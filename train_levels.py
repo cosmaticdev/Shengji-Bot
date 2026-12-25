@@ -29,11 +29,11 @@ LEVELS = {
     1: Level("Novice", Spec("level1", 1, (32,), (32,)), Stop(2), dict(rounds=10_000)),
     2: Level("Casual", Spec("level2", 2, (64, 64), (64, 32)), Stop(4), dict(rounds=30_000)),
     3: Level(
-        "Regular", Spec("level3", 3, (192, 192, 96), (128, 64)), Stop(10), dict(rounds=80_000)
+        "Regular", Spec("level3", 3, (192, 192, 96), (128, 64)), Stop(15), dict(rounds=80_000)
     ),
-    4: Level("Expert", Spec("level4", 4, (256, 256, 128), (128, 64)), Stop(30)),
+    4: Level("Expert", Spec("level4", 4, (256, 256, 128), (128, 64)), Stop(40)),
     5: Level(
-        "Master", Spec("level5", 4, (256, 256, 128), (128, 64), worlds=24), Stop(20), parent=4
+        "Master", Spec("level5", 4, (256, 256, 128), (128, 64), worlds=24), Stop(30), parent=4
     ),
     # Larger networks that remember who played what and guess who holds what, a shorter but
     # smarter look-ahead, and a long run in which the members share their experience.

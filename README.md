@@ -10,7 +10,7 @@ that plays out possible deals before it commits.
   GIL, so every core plays at once.
 - **Correct.** Move legality is a port of
   [rbtying/shengji](https://github.com/rbtying/shengji), tested against the original Rust
-  code on random positions.
+  code on random positions, as are bids and scores.
 - **Honest.** Bots see their own hand and what is public. Tests rearrange the hidden cards
   and check that no decision changes.
 
@@ -81,23 +81,45 @@ still loses 8% of its rounds against level 5's network.
 
 ### Results
 
-Share of rounds won by the bundled models. Every deal is played twice with the sides swapped,
-and each side is one level.
+Share of rounds won in the usual game: four players, two decks, the rules page. Every deal is
+played twice with the sides swapped, and each side is one level.
 
 | Level | vs the level below | vs rule-based bot | Self-play rounds | Training time |
 |---|---|---|---|---|
-| 1 Novice | 82.9% (vs random play) | 32.3% | 16 thousand | seconds |
-| 2 Casual | 66.1% | 49.3% | 128 thousand | 15 s |
-| 3 Regular | 59.0% | 63.4% | 800 thousand | 6 min |
-| 4 Expert | 58.5% | 69.5% | 4.6 million | 43 min |
-| 5 Master | 57.3% | 73.8% | + 3.0 million | + 14 min |
+| 1 Novice | 84.1% (vs random play) | 31.7% | 16 thousand | seconds |
+| 2 Casual | 60.7% | 47.5% | 128 thousand | 25 s |
+| 3 Regular | 61.3% | 61.5% | 1.2 million | 5 min |
+| 4 Expert | 57.9% | 68.3% | 6.1 million | 23 min |
+| 5 Master | 57.7% | 73.5% | + 4.6 million | + 17 min |
 
 Levels 1-4 played 10,000 rounds per pairing (within about 1 point). Level 5 is slower because
 it searches, so it played 1,000 rounds against level 4 (within about 3 points) and 400 against
 the rule-based bot (within about 5). Most of level 5's edge is the search: its network alone
-beats level 4 in 51.2% of rounds.
+beats level 4 in 50.9% of rounds.
 
-Training all five took about an hour on an Apple M5 (10 cores, 16 GB). On that machine
+The bots also beat the rule-based bot at every other table. Level 5's network alone, without
+search, wins this share of rounds (2,000 per table, within about 2 points):
+
+| Decks | 4 players | 6 players | 8 players |
+|---|---|---|---|
+| 2 | 69.8% | 65.2% | 64.5% |
+| 3 | 67.5% | 67.7% | 67.3% |
+| 4 | 70.0% | 70.3% | 68.5% |
+
+| Finding friends | 4 players | 5 players | 6 players | 7 players | 8 players |
+|---|---|---|---|---|---|
+| 2 decks | 55.5% | 56.9% | 54.1% | 54.2% | 53.8% |
+| 3 decks | 53.9% | 55.8% | 54.9% | 54.6% | 54.0% |
+| 4 decks | 56.2% | 56.9% | 54.8% | 56.0% | 54.3% |
+
+Shares are closer to half when finding friends because teams form during play, so both bots
+usually sit on both sides. A network that practised nothing else for seven minutes won only
+50.3% against one that spent the same time on every table.
+
+Over all tables and [house rules](#house-rules) together, the margins are smaller: level 5
+wins 52.0% of rounds against level 4, too close to call after 960 rounds.
+
+Training all five took about 45 minutes on an Apple M5 (10 cores, 16 GB). On that machine
 `shengji bench` measures 9,500 rounds per second for level 4 and 98,000 for the rule-based
 bot.
 
@@ -129,7 +151,8 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 | `--belief-hidden 384 256` | add a network that guesses hidden cards for the search |
 | `--against level4 level5` | more opponents to practise against |
 | `--start-from RUN` | begin with the final population of another run; the new networks may be wider |
-| `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares |
+| `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares (default: [all](#rules)) |
+| `--house site` | [house rules](#house-rules) to practise (default `mixed`) |
 | `--device cpu` | default: any working GPU, else the CPU |
 | `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
 | `--fresh` | ignore checkpoints and start over |
@@ -242,6 +265,7 @@ standard errors), and otherwise says that the two are too close to call.
 | `--full` | play all rounds even when the answer is clear, for a more exact gap |
 | `--every-format` | all 24 tables: 4-8 players, 2-4 decks, fixed teams and finding friends |
 | `--format 4p2d 5p3d-ff` | only these tables |
+| `--house site` | play by other [house rules](#house-rules), or `mixed` |
 | `--no-search` | compare the networks alone, which is far faster |
 
 ## Using a bot in your own code
@@ -271,14 +295,45 @@ The game follows [Robert Ying's rules](https://robertying.com/shengji/rules.html
 2-4 decks, fixed teams (升级) or finding friends (找朋友), no-trump bids, throws, and the kitty
 multiplier.
 
-- Bots train mostly on four players with two decks (76% of rounds), plus five players finding
-  friends and six players with three decks (12% each). Other formats work, but the bots have
-  not practised them.
-- If nobody bids, the first kitty card sets the trump; in the opening round the cards are
-  dealt again.
-- Where his implementation's default settings go beyond the rules page, the page wins: no bonus
-  level for a small defending team, attackers gain at most three levels, and a match ends by
-  defending at ace rather than at a further no-trump rank.
+If nobody bids, the first kitty card sets the trump; in the opening round the cards are dealt
+again.
+
+Bots practise all 24 combinations of players, decks and teams. The usual game, four players
+with two decks, gets 29% of the rounds. Half of all rounds follow the rules page, a quarter
+the defaults of the [online game](https://github.com/rbtying/shengji), and a quarter random
+house rules. The networks are told which rules apply.
+
+### House rules
+
+`--house` works with `play`, `train`, `tournament` and `compare`. It takes `page` (the rules
+page), `site` (the online game's defaults) or changes to either:
+
+```bash
+shengji play level4 --format 6p3d-ff --house site,friends=1,throw_penalty
+```
+
+| Option | Default | Others |
+|---|---|---|
+| `friends` | half the players, less one | how many friends to name, 1-3 |
+| `kitty` | the usual size | any size up to 20 that deals evenly |
+| `power` | off | the kitty counts 2^n times instead of 2n, for a last trick won with n cards |
+| `throw_penalty` | off | ten points for a failed throw |
+| `bonus` | off (`site`: on) | an extra level for defending with fewer friends than named |
+| `uncapped` | off (`site`: on) | sides can gain more than three levels |
+| `single_join` | off | a friend card does not count when a known defender plays it |
+| `first_bidder` | off | the first bidder leads the opening round, not the highest |
+| `bidding` | `joker` | among equal bids, `suit`: higher suits win too; `longer`: none wins |
+| `joker_bids` | `two` | jokers for a no-trump bid: `all`, `all-but-one` (for big jokers), `never` |
+| `reinforce` | `same` | `overturn`: the top bidder may change suit; `match`: others may draw level |
+| `kitty_bid` | `first` | `rank`: the first kitty card of the trump rank, or joker, sets the trump |
+| `friend_cards` | `plain` | `any`, also trumps; `not-highest`; `no-points` |
+
+Off the rules page, ranks go on to a no-trump rank after ace, where only jokers are trump. A
+`mixed` value trains or compares under the mix described above.
+
+The online game has a few more options that change play, which are not supported: other rules
+for following and drawing out tuples, tractor sizes, bombs, shortened or special decks,
+custom point steps, and passing the kitty on.
 
 ## Project layout
 
@@ -286,6 +341,7 @@ multiplier.
 shengji_bot/
   engine/rules.pyx      card order, trick formats, legality (port of rbtying/shengji)
   engine/game.pyx       a round from the first draw to the score
+  house.py              house rules
   engine/moves.pyx      candidate plays
   engine/features.pyx   what each level may see, as network inputs
   engine/net.pyx        network inference (half precision on ARM)

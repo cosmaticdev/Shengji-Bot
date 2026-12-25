@@ -19,7 +19,7 @@ EVERY = {
 }
 # For training: all of them, the common game most, and usual numbers of decks more than others.
 MIXED = {
-    (n, d, ff): 8.0 if (n, d, ff) == (4, 2, 0) else 2.0 if d == n // 2 else 1.0
+    (n, d, ff): 12.0 if (n, d, ff) == (4, 2, 0) else 2.0 if d == n // 2 else 1.0
     for n, d, ff in EVERY
 }
 

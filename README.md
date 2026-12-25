@@ -37,9 +37,9 @@ shengji play level3
 shengji play level2 level5 level2
 ```
 
-Seat 2 is your partner, seats 1 and 3 are your opponents. When it is
-your turn to play cards, type `hint` to see what the first bot would do, or pick
-another adviser with `--hints level5`.
+Seat 2 is your partner, seats 1 and 3 are your opponents. When it is your turn to play
+cards, type `hint` to see what the first bot would do, or pick another adviser with `--hints
+level5`.
 
 ## The levels
 
@@ -159,12 +159,12 @@ shengji export level4 level4.pt
 ```
 
 It holds two plain networks, `play` for cards and `setup` for bidding, burying and naming
-friends, plus `belief` for guessing hidden cards if the bot has one. Each is a stack of linear layers with ReLU between them, and the keys load straight
-into `torch.nn.Sequential`. The input is the byte features from
-[features.pyx](shengji_bot/engine/features.pyx) divided by 100. The first two
-return the expected (win, levels, points) after one action, which the bot weighs by the `goal`
-in the metadata. Search is code, not weights, so a level 5 file plays at full strength only with
-this engine.
+friends, plus `belief` for guessing hidden cards if the bot has one. Each is a stack of
+linear layers with ReLU between them, and the keys load straight into `torch.nn.Sequential`.
+The input is the byte features from [features.pyx](shengji_bot/engine/features.pyx) divided
+by 100. The first two return the expected (win, levels, points) after one action, which the
+bot weighs by the `goal` in the metadata. Search is code, not weights, so a level 5 file
+plays at full strength only with this engine.
 
 ### How it works
 

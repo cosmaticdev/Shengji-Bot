@@ -56,9 +56,7 @@ def structured_lead(rng, rules, cards):
         width = rng.choice([2, 2, 3])
         run = []
         for c in sorted(counts, key=rules.strength):
-            if counts[c] >= width and (
-                not run or rules.strength(c) == rules.strength(run[-1]) + 1
-            ):
+            if counts[c] >= width and (not run or rules.strength(c) == rules.strength(run[-1]) + 1):
                 run.append(c)
             elif len(run) >= 2:
                 break
@@ -144,9 +142,7 @@ def test_throws_and_winners_match():
             plays.append(play)
         if None in plays:
             continue
-        queries.append(
-            {"op": "trick", "rank": rank, "suit": suit, "hands": hands, "plays": plays}
-        )
+        queries.append({"op": "trick", "rank": rank, "suit": suit, "hands": hands, "plays": plays})
         ours.append(
             {"led": sorted(led), "ok": [True] * 4, "winner": rules.winner([led, *plays[1:]])}
         )

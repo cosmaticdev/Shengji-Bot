@@ -8,7 +8,7 @@ HELP = """Cards are written rank then suit letter: 10h, Ks, 5d, Ac; jokers are s
   play or bury   type the cards, e.g.  5h 5h
   bid            type the cards you show, e.g.  2s 2s ; press Enter to pass
   name a friend  card and copy, e.g.  As 1  (1 = whoever plays the first ace of spades)
-  hint           what the strongest seated bot would play
+  hint           what a bot would play
   quit"""
 
 

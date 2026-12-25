@@ -2,9 +2,9 @@
 
 Bots for the card game [Shengji](https://robertying.com/shengji/rules.html) (升级, also called
 tractor or 80 points) that teach themselves to play. Populations of neural networks play
-each other, learn from the results, and evolve over generations. The outcome is five
-difficulty levels, from a novice to a card-counting master that plays out possible deals
-before it commits.
+each other, learn from the results, and evolve over generations, for as long as you let
+them. Five trained difficulty levels are included, from a novice to a card-counting master
+that plays out possible deals before it commits.
 
 - **Fast.** The rules, bots, network inference and self-play are Cython running without the
   GIL, so every core plays at once.
@@ -28,17 +28,18 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-Play a match against three level 3 bots, or give each bot its own level:
+Play a match against three level 3 bots, or choose each bot:
 
 ```bash
-shengji play --level 3
+shengji play level3
 ```
 ```bash
-shengji play --level 2 5 2
+shengji play level2 level5 level2
 ```
 
 Seat 2 is your partner, seats 1 and 3 are your opponents. When it is
-your turn to play cards, type `hint` to see what the strongest bot at the table would do.
+your turn to play cards, type `hint` to see what the first bot would do, or pick
+another adviser with `--hints level5`.
 
 ## The five levels
 
@@ -86,38 +87,73 @@ bot.
 
 ## Training your own
 
-```bash
-shengji train
-```
-
-trains all five levels in order and saves them to `shengji_bot/models/`. Useful options:
+Name a bot and say when to stop. The best network of the final generation is kept as
+`shengji_bot/models/<name>.npz`, ready for every command here.
 
 ```bash
-shengji train --level 4 --generations 80 --rounds 300000
+shengji train mybot --time 2h
 ```
+```bash
+shengji train mybot --generations 40 --population 8
+```
+
+Limits can be a training time, a number of generations or a total number of self-play
+rounds. Training stops at whichever comes first, and the learning rate winds down towards it.
 
 | Option | Meaning |
 |---|---|
-| `--level 1 2` | only these levels |
-| `--generations N` | generations to train |
-| `--rounds N` | self-play rounds per generation, in steps of 4,000 |
+| `--time 1h30m` | stop after this much training time |
+| `--generations N` | stop after N generations |
+| `--total-rounds N` | stop after N self-play rounds |
 | `--population N` | networks per generation (default 6) |
+| `--rounds N` | self-play rounds per generation, in steps of 4,000 (default 150,000) |
+| `--tier N` | what it may know, 1-4 as in the table above (default 4, counts cards) |
+| `--hidden 256 256 128` | layer sizes of the network that plays; `--setup-hidden` for the other |
+| `--worlds 24` | finished bot searches this many deals per play; `--width` plays compared |
+| `--against level4 level5` | more opponents to practise against |
+| `--start-from RUN` | begin with the final population of another run of the same shape |
 | `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares |
 | `--device cpu` | default: CUDA or Apple GPU if there is one |
-| `--models DIR` | save to, and read lower levels from, this folder instead of the bundled models |
-| `--runs DIR` | keep checkpoints and history here (default `runs`) |
-| `--fresh` | ignore checkpoints |
+| `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
+| `--fresh` | ignore checkpoints and start over |
 
-Progress is saved to `runs/level*/` after every generation. Stop with Ctrl-C and run the
-same command to continue. `runs/level*/history.jsonl` records fitness, evolved settings and
-strength against the rule-based bot.
+Every generation is saved to `runs/<name>/`, along with the best bot so far (`latest.npz`)
+and `history.jsonl`, which records fitness, evolved settings and strength against the
+rule-based bot. Stop with Ctrl-C and run the same command to continue. Limits count the whole
+run, so raising one trains a finished bot further.
+
+The five levels are only recipes for this trainer. They live in
+[train_levels.py](train_levels.py), which retrains them all or just the ones you name:
+
+```bash
+python train_levels.py 1 2 3
+```
+
+### Weight files
+
+A model is one `.npz` file (NumPy arrays plus JSON metadata). Export it for other tools as
+safetensors or a PyTorch file:
+
+```bash
+shengji export level4 level4.safetensors
+```
+```bash
+shengji export level4 level4.pt
+```
+
+It holds two plain networks, `play` for cards and `setup` for bidding, burying and naming
+friends. Each is a stack of linear layers with ReLU between them, and the keys load straight
+into `torch.nn.Sequential`. The input is the byte features from
+[features.pyx](shengji_bot/engine/features.pyx) divided by 100 and the output is the value of
+one action. Search is code, not weights, so a level 5 file plays at full strength only with
+this engine.
 
 ### How it works
 
 One generation:
 
 1. **Self-play.** Six networks play rounds against themselves, each other and a league: a
-   rule-based bot, the two levels below, and past champions.
+   rule-based bot, past champions, and any bots you add. Levels also face the two below them.
 2. **Learning.** Each network predicts how a round will end, given what the player knows and
    the play it is considering. It is trained on the real outcomes of its own decisions, and
    plays whatever it rates highest, plus a little random exploration. This is deep Monte
@@ -138,10 +174,10 @@ network.
 shengji tournament
 ```
 ```bash
-shengji tournament 3 5 --rounds 2000
+shengji tournament level3 level5 --rounds 2000
 ```
 ```bash
-shengji bench 4
+shengji bench level4
 ```
 
 ## Using a bot in your own code
@@ -150,9 +186,9 @@ shengji bench 4
 from shengji_bot.cards import names
 from shengji_bot.engine.agent import Player
 from shengji_bot.engine.game import Table
-from shengji_bot.levels import load_level
+from shengji_bot.model import load_model
 
-bot = Player(load_level(5).agent())
+bot = Player(load_model("level5").agent())
 table = Table(players=4, decks=2, rank=0, landlord=None, seed=1)
 while table.phase != "done":
     if table.phase == "play" and not table.trick:
@@ -191,9 +227,10 @@ shengji_bot/
   engine/net.pyx        network inference
   engine/agent.pyx      decisions, look-ahead search, threaded self-play
   train/                learner, evolution and training loop (PyTorch)
-  levels.py             the five levels; edit this to change them
+  model.py, export.py   trained models and other weight formats
   evaluate.py           duplicate-deal matches and Elo
   match.py, play.py     whole matches and the terminal game
+train_levels.py         recipes for the five levels; edit this to change them
 tools/oracle/           runs the original Rust rules for comparison
 ```
 

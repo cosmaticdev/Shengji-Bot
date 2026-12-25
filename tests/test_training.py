@@ -1,4 +1,5 @@
 import json
+import struct
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,37 +9,55 @@ import pytest
 import shengji_bot
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent
-from shengji_bot.levels import LEVELS, Model, load_level, model_path
+from shengji_bot.export import export
+from shengji_bot.model import BUNDLED, Model, available, load_model
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
 from shengji_bot.train.learner import PopulationNet  # noqa: E402
-from shengji_bot.train.trainer import CheckpointError, Config, Trainer, train_level  # noqa: E402
+from shengji_bot.train.trainer import (  # noqa: E402
+    CheckpointError,
+    Config,
+    Spec,
+    Stop,
+    Trainer,
+    train,
+)
+from train_levels import LEVELS  # noqa: E402
 
-TINY = replace(LEVELS[4], hidden=(16, 16), setup_hidden=(8,), generations=2, rounds=600)
+TINY = Spec("tiny", 4, (16, 16), (8,), worlds=3)
 
 
 def tiny_config(**kw):
-    return Config(
-        population=3, batch=64, chunk=50, pulse=300, eval_rounds=20, snapshots=1, device="cpu", **kw
-    )
+    small = dict(population=3, rounds=600, batch=64, chunk=50, pulse=300, eval_rounds=20)
+    return Config(**(small | dict(snapshots=1, device="cpu") | kw))
 
 
 def test_level_ladder_is_what_we_promise():
-    assert [n for n, level in LEVELS.items() if level.counts_cards] == [4, 5]
-    assert [n for n, level in LEVELS.items() if level.worlds] == [5]
+    assert [n for n, level in LEVELS.items() if level.spec.tier == 4] == [4, 5]
+    assert [n for n, level in LEVELS.items() if level.spec.worlds] == [5]
     effort = {}
     for n, level in LEVELS.items():
         effort[n] = level.generations * level.rounds + effort.get(level.parent, 0)
         if level.parent:
-            parent = LEVELS[level.parent]
-            assert (level.hidden, level.setup_hidden) == (parent.hidden, parent.setup_hidden)
+            parent = LEVELS[level.parent].spec
+            assert (level.spec.hidden, level.spec.setup_hidden) == (
+                parent.hidden,
+                parent.setup_hidden,
+            )
+        bundled = load_model(level.spec.name)
+        assert (bundled.name, bundled.tier) == (level.spec.name, level.spec.tier)
+        assert bundled.worlds == level.spec.worlds
     assert list(effort.values()) == sorted(effort.values())
 
 
-def test_bundled_models_live_in_the_package():
-    assert model_path(1) == Path(shengji_bot.__file__).parent / "models/level1.npz"
+def test_models_load_by_name_or_path():
+    assert BUNDLED == Path(shengji_bot.__file__).parent / "models"
+    assert {level.spec.name for level in LEVELS.values()} <= set(available())
+    assert load_model(BUNDLED / "level1.npz").name == "level1"
+    with pytest.raises(FileNotFoundError, match="level1"):
+        load_model("level99")
 
 
 def test_members_learn_independently():
@@ -97,23 +116,92 @@ def test_mutation_stays_in_range():
 
 
 def test_train_save_load_and_resume(tmp_path):
-    runs, models = tmp_path / "runs", tmp_path / "models"
-    path = train_level(TINY, tiny_config(), runs, models)
-    model = load_level(4, models)
-    assert model.tier == 4 and model.info["generations"] == 2 and path.exists()
-    history = runs / "level4/history.jsonl"
-    generations = [json.loads(h)["generation"] for h in history.read_text().splitlines()]
-    assert generations == [1, 2]
-    again = Trainer(TINY, tiny_config(), runs / "level4")
-    assert again.resume() and again.generation == 2 and again.rounds == 1200
+    out = tmp_path / "tiny.npz"
+    lines = []
+
+    def go(generations, spec=TINY, **kw):
+        stop = Stop(generations=generations)
+        return train(spec, tiny_config(), stop, out, runs=tmp_path, log=lines.append, **kw)
+
+    model = go(2)
+    assert model.info["generations"] == 2 and model.info["rounds"] == 1200
+    kept = load_model("tiny", tmp_path)
+    assert (kept.tier, kept.worlds, kept.goal) == (4, 3, model.goal)
+    history = tmp_path / "tiny/history.jsonl"
+    assert [json.loads(h)["generation"] for h in history.read_text().splitlines()] == [1, 2]
+    assert Model.load(tmp_path / "tiny/latest.npz").info["generations"] == 2
+
+    # The same limit trains no further; a higher one continues.
+    assert go(2).info["generations"] == 2 and "already" in " ".join(lines)
+    assert go(3, league=[model]).info["generations"] == 3
+    assert len(history.read_text().splitlines()) == 3
     # Starting over replaces the history instead of adding to it.
-    train_level(TINY, tiny_config(), runs, models, resume=False)
-    assert len(history.read_text().splitlines()) == 2
-    child = Trainer(replace(TINY, number=5), tiny_config(), runs / "level5")
-    assert not child.inherit(runs / "level1") and child.inherit(runs / "level4")
-    assert child.generation == 0 and child.genes[0].lr == again.genes[0].lr
-    model.save(tmp_path / "copy.npz")
-    assert Model.load(tmp_path / "copy.npz").goal == model.goal
+    assert go(1, fresh=True).info["generations"] == 1
+    assert len(history.read_text().splitlines()) == 1
+
+    parent = Trainer(TINY, tiny_config(), Stop(1), tmp_path / "tiny")
+    child = Trainer(TINY, tiny_config(seed=5), Stop(1), tmp_path / "child")
+    parent.resume()
+    child.inherit(tmp_path / "tiny")
+    assert child.generation == 0 and child.genes == parent.genes
+    with pytest.raises(CheckpointError, match="no run"):
+        go(1, replace(TINY, name="other"), start_from="missing")
+    with pytest.raises(CheckpointError, match="hidden"):
+        go(1, replace(TINY, name="other", hidden=(8,)), start_from="tiny")
+
+
+def test_training_stops_at_the_nearest_limit(tmp_path):
+    with pytest.raises(ValueError, match="stop"):
+        Stop()
+    stop = Stop(generations=10, seconds=100, rounds=1000)
+    assert stop.progress(1, 50, 200) == 0.5 and stop.progress(1, 0, 1000) == 1
+
+    # Rounds and time can end a generation early, after the pulse in progress.
+    def run(name, stop):
+        return train(
+            replace(TINY, name=name), tiny_config(rounds=100_000), stop, tmp_path / "m.npz",
+            runs=tmp_path, log=lambda _: None,
+        ).info  # fmt: skip
+
+    assert run("rounds", Stop(rounds=900))["rounds"] == 900
+    timed = run("time", Stop(seconds=1.5, generations=50))
+    assert timed["generations"] == 1 and timed["rounds"] < 100_000
+
+
+@pytest.mark.parametrize("kind", ["npz", "safetensors", "pt"])
+def test_exported_weights_give_the_same_values(kind, tmp_path):
+    model, path = load_model("level2"), tmp_path / f"m.{kind}"
+    export(model, path)
+    if kind == "npz":
+        assert Model.load(path).goal == model.goal
+        return
+    if kind == "pt":
+        state = torch.load(path, weights_only=True)["play"]
+    else:
+        raw = path.read_bytes()
+        (size,) = struct.unpack("<Q", raw[:8])
+        header, state = json.loads(raw[8 : 8 + size]), {}
+        assert json.loads(header.pop("__metadata__")["name"]) == "level2"
+        for key, info in header.items():
+            a, b = info["data_offsets"]
+            data = np.frombuffer(raw[8 + size + a : 8 + size + b], "<f4").reshape(info["shape"])
+            if key.startswith("play."):
+                state[key.removeprefix("play.")] = torch.from_numpy(data.copy())
+    layers = []
+    for i in range(0, len(state), 2):
+        outputs, inputs = state[f"{i}.weight"].shape
+        layers += [torch.nn.Linear(inputs, outputs), torch.nn.ReLU()]
+    net = torch.nn.Sequential(*layers[:-1])
+    net.load_state_dict(state)
+    x = np.random.default_rng(0).integers(0, 200, (6, inputs_of(model)), np.uint8)
+    from shengji_bot.engine.net import Net
+
+    got = net(torch.from_numpy(x).float() / 100)[:, 0].detach().numpy()
+    np.testing.assert_allclose(got, Net(model.play)(x), rtol=1e-4, atol=1e-4)
+
+
+def inputs_of(model):
+    return model.play[0][0].shape[0]
 
 
 def test_compare_is_fair_and_detects_strength():
@@ -130,8 +218,6 @@ def test_elo_orders_players():
 
 
 def test_checkpoints_need_the_same_population(tmp_path):
-    Trainer(TINY, tiny_config(), tmp_path).save()
-    other = tiny_config()
-    other.population = 4
+    Trainer(TINY, tiny_config(), Stop(1), tmp_path).save()
     with pytest.raises(CheckpointError, match="--population"):
-        Trainer(TINY, other, tmp_path).resume()
+        Trainer(TINY, tiny_config(population=4), Stop(1), tmp_path).resume()

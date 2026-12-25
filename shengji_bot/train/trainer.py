@@ -1,4 +1,4 @@
-"""The training loop for one level.
+"""The training loop.
 
 Each generation:
   1. self-play: members play each other, themselves and a league of fixed opponents;
@@ -10,8 +10,9 @@ Each generation:
 
 import json
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -21,16 +22,55 @@ import torch
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
 from shengji_bot.engine.features import DIMS
-from shengji_bot.levels import Level, Model, model_path
+from shengji_bot.model import Model
 from shengji_bot.train.learner import PopulationNet, pick_device
 from shengji_bot.train.population import Genes, select
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
 
+@dataclass(frozen=True)
+class Spec:
+    """The bot to train: what it may know, the size of its networks, and its search.
+
+    `tier`, `worlds` and `width` are explained in shengji_bot/model.py. Search is only
+    used by the finished bot, not in self-play.
+    """
+
+    name: str
+    tier: int = 4
+    hidden: tuple[int, ...] = (256, 256, 128)
+    setup_hidden: tuple[int, ...] = (128, 64)
+    worlds: int = 0
+    width: int = 5
+
+
+@dataclass(frozen=True)
+class Stop:
+    """When training is done: at whichever limit comes first.
+
+    Limits cover the whole run, including earlier sittings, so raising one continues it.
+    """
+
+    generations: int | None = None
+    seconds: float | None = None
+    rounds: int | None = None  # self-play rounds over the whole population
+
+    def __post_init__(self):
+        if not any((self.generations, self.seconds, self.rounds)):
+            raise ValueError("give a number of generations, seconds or rounds to stop at")
+
+    def progress(self, generations: int, seconds: float, rounds: int) -> float:
+        """Share of the way to the nearest limit; 1 or more means stop."""
+        done = (generations, seconds, rounds)
+        limits = (self.generations, self.seconds, self.rounds)
+        return max(d / limit for d, limit in zip(done, limits, strict=True) if limit)
+
+
 @dataclass
 class Config:
     population: int = 6
+    rounds: int = 150_000  # self-play rounds per generation, over the whole population
     batch: int = 1024  # decisions per member and step
     reuse: float = 2.0  # times each recorded decision is learnt from, on average
     chunk: int = 100  # self-play rounds per task
@@ -54,21 +94,22 @@ class CheckpointError(ValueError):
 
 
 class Trainer:
-    def __init__(self, level: Level, config: Config, run_dir: Path, league=(), log=say):
-        self.level, self.cfg, self.log = level, config, log
+    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), log=say):
+        self.spec, self.cfg, self.stop, self.log = spec, config, stop, log
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = pick_device(config.device)
         self.rng = np.random.default_rng(config.seed)
         torch.manual_seed(config.seed)
         members = config.population
-        self.play_net = PopulationNet(members, PLAY_DIM, level.hidden, self.device)
-        self.setup_net = PopulationNet(members, DIMS["setup"], level.setup_hidden, self.device)
+        self.play_net = PopulationNet(members, PLAY_DIM, spec.hidden, self.device)
+        self.setup_net = PopulationNet(members, DIMS["setup"], spec.setup_hidden, self.device)
         self.genes = [Genes.random(self.rng) for _ in range(members)]
         self.fixed = [Agent("rules"), *league]  # opponents that never change
         self.snapshots: list[Model] = []
         self.generation = 0
         self.rounds = 0
+        self.seconds = 0.0  # spent in finished generations
         self.fitness = np.zeros(members)
 
     # -- agents --
@@ -81,7 +122,9 @@ class Trainer:
             strict=True,
         )
         return [
-            Model(self.level.number, self.level.tier, play, setup, goal)
+            Model(
+                self.spec.name, self.spec.tier, play, setup, goal, self.spec.worlds, self.spec.width
+            )
             for (play, setup), goal in zip(nets, goals, strict=True)
         ]
 
@@ -177,44 +220,63 @@ class Trainer:
         if self.generation == 0:
             (self.run_dir / "history.jsonl").unlink(missing_ok=True)
         with ThreadPoolExecutor(workers) as pool:
-            while self.generation < self.level.generations:
+            while self.progress() < 1:
                 self.one_generation(pool)
                 self.save()
             return self.champion(pool)
 
+    def progress(self, rounds: int = 0, seconds: float = 0) -> float:
+        """How far training is, counting work done since the last generation ended."""
+        return self.stop.progress(self.generation, self.seconds + seconds, self.rounds + rounds)
+
     def one_generation(self, pool) -> None:
-        start, size = time.time(), self.cfg.population
-        league = [*self.fixed, *(m.agent() for m in self.snapshots)]
-        pulses = max(1, round(self.level.rounds / self.cfg.pulse))
-        losses, waiting = [], None
-        for pulse in range(pulses + 1):
+        start, size, before = time.time(), self.cfg.population, self.progress()
+        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
+        pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
+        losses, waiting, played = [], None, 0
+        while True:
             # Play the next pulse with current weights while learning from the last one.
-            if pulse < pulses:
+            now = self.progress(played * self.cfg.pulse, time.time() - start)
+            more = played < pulses and (now < 1 or not played)
+            if more:
                 learners = [
-                    m.agent(eps=g.eps, slot=i)
+                    m.agent(eps=g.eps, slot=i, search=False)
                     for i, (m, g) in enumerate(zip(self.models(False), self.genes, strict=True))
                 ]
                 upcoming = self.self_play(self.cfg.pulse, learners + league, pool)
             if waiting:
                 results = [f.result() for f in waiting]
-                done = self.generation + (pulse - 1) / pulses
-                decay = 0.1 + 0.45 * (1 + np.cos(np.pi * done / self.level.generations))
+                if self.stop.generations:
+                    now = max(now, (self.generation + played / pulses) / self.stop.generations)
+                decay = 0.1 + 0.45 * (1 + np.cos(np.pi * min(1, now)))
                 losses.append(self.learn(self.play_net, [r[2] for r in results], decay))
                 self.learn(self.setup_net, [r[3] for r in results], decay)
+            if not more:
+                break
             waiting = upcoming
-        self.rounds += pulses * self.cfg.pulse
+            played += 1
+        self.rounds += played * self.cfg.pulse
 
         models = self.models(True)
-        self.fitness, error = self.tournament([m.agent() for m in models] + league, pool)
+        self.fitness, error = self.tournament(
+            [m.agent(search=False) for m in models] + league, pool
+        )
         best = int(np.argmax(self.fitness))
-        rules = evaluate.compare(models[best].agent(), self.fixed[0], 2_000, seed=1, pool=pool)
-        every = max(1, self.level.generations // (2 * self.cfg.snapshots))
-        if (self.generation + 1) % every == 0:
-            self.snapshots = [*self.snapshots, models[best]][-self.cfg.snapshots :]
+        rules = evaluate.compare(
+            models[best].agent(search=False), self.fixed[0], 2_000, seed=1, pool=pool
+        )
         champion_genes = self.genes[best].dump()
-        final = self.generation + 1 == self.level.generations
-        replaced = [] if final else self.evolve(error)
         self.generation += 1
+        seconds = time.time() - start
+        self.seconds += seconds
+        models[best].info = self.info(best)
+        models[best].save(self.run_dir / "latest.npz")
+        after = self.progress()
+        # Past champions join the league at evenly spaced points of the run.
+        slots = 2 * self.cfg.snapshots
+        if int(after * slots) > int(before * slots):
+            self.snapshots = [*self.snapshots, models[best]][-self.cfg.snapshots :]
+        replaced = self.evolve(error) if after < 1 else []
         entry = {
             "generation": self.generation,
             "rounds": self.rounds,
@@ -226,12 +288,12 @@ class Trainer:
             "replaced": replaced,
             "vs_rules": {"levels": round(float(rules.levels), 3),
                          "win_rate": round(float(rules.win_rate), 3)},
-            "seconds": round(time.time() - start, 1),
+            "seconds": round(seconds, 1),
         }  # fmt: skip
         with (self.run_dir / "history.jsonl").open("a") as f:
             f.write(json.dumps(entry) + "\n")
         self.log(
-            f"level {self.level.number} gen {self.generation:3d}/{self.level.generations}"
+            f"{self.spec.name} gen {self.generation:3d} ({min(after, 1):4.0%})"
             f"  loss {entry['loss']:.3f}"
             f"  fitness {self.fitness.min():+.2f}..{self.fitness.max():+.2f}"
             f"  vs rules {rules.levels:+.2f} ({rules.win_rate:.0%})"
@@ -241,30 +303,34 @@ class Trainer:
     def champion(self, pool) -> Model:
         """The best member after a longer final tournament."""
         models = self.models(True)
-        league = [*self.fixed, *(m.agent() for m in self.snapshots)]
+        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
         rounds, self.cfg.eval_rounds = self.cfg.eval_rounds, 3 * self.cfg.eval_rounds
-        self.fitness, _ = self.tournament([m.agent() for m in models] + league, pool)
+        self.fitness, _ = self.tournament([m.agent(search=False) for m in models] + league, pool)
         self.cfg.eval_rounds = rounds
         best = int(np.argmax(self.fitness))
         model = models[best]
-        model.worlds, model.width = self.level.worlds, self.level.width
-        model.info = {
+        model.info = self.info(best)
+        return model
+
+    def info(self, member: int) -> dict:
+        return {
             "generations": self.generation,
             "rounds": self.rounds,
+            "seconds": round(self.seconds),
             "population": self.cfg.population,
-            "genes": self.genes[best].dump(),
+            "genes": self.genes[member].dump(),
             "seed": self.cfg.seed,
         }
-        return model
 
     # -- checkpoints --
 
     def save(self) -> None:
         """Everything needed to resume, written atomically after each generation."""
         state = {
-            "level": self.level.number,
+            "spec": asdict(self.spec),
             "generation": self.generation,
             "rounds": self.rounds,
+            "seconds": self.seconds,
             "play": self.play_net.state(),
             "setup": self.setup_net.state(),
             "genes": [g.dump() for g in self.genes],
@@ -282,56 +348,65 @@ class Trainer:
         if len(state["genes"]) != self.cfg.population:
             raise CheckpointError(
                 f"{path} holds a population of {len(state['genes'])}, not {self.cfg.population}:"
-                " pass a matching --population, or another --runs folder"
+                " pass a matching --population, or start over with --fresh"
             )
+        for key in ("tier", "hidden", "setup_hidden"):
+            mine, saved = getattr(self.spec, key), state["spec"][key]
+            if mine != saved:
+                raise CheckpointError(f"{path} has {key} {saved}, not {mine}")
         self.play_net.load(state["play"])
         self.setup_net.load(state["setup"])
         self.genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
         return state
 
-    def inherit(self, parent_dir: Path) -> bool:
-        """Start from another level's final population."""
+    def inherit(self, parent_dir: Path) -> None:
+        """Start from another run's final population."""
         path = Path(parent_dir) / "state.pt"
         if not path.exists():
-            return False
+            raise CheckpointError(f"no run to start from at {path}")
         self._load_population(path)
-        return True
 
     def resume(self) -> bool:
         path = self.run_dir / "state.pt"
         if not path.exists():
             return False
         state = self._load_population(path)
-        if state["level"] != self.level.number:
-            raise CheckpointError(f"{path} belongs to level {state['level']}")
         self.rng.bit_generator.state = state["rng"]
         self.generation, self.rounds = state["generation"], state["rounds"]
+        self.seconds = state["seconds"]
         self.snapshots = [
             Model.load(self.run_dir / f"snapshot{i}.npz") for i in range(state["snapshots"])
         ]
         return True
 
 
-def train_level(
-    level: Level, config: Config, runs: Path, models: Path | None = None, *, resume=True, log=say
-) -> Path:
-    """Train one level against the levels below it and save the champion."""
-    league = []
-    for lower in range(max(1, level.number - 2), level.number):
-        path = model_path(lower, models)
-        if path.exists():
-            league.append(Model.load(path).agent(search=False))
-        else:
-            log(f"level {level.number}: training without level {lower}, as {path} does not exist")
-    trainer = Trainer(level, config, Path(runs) / f"level{level.number}", league, log)
-    if resume and trainer.resume():
-        log(f"resuming level {level.number} after generation {trainer.generation}")
-    elif level.parent:
-        if trainer.inherit(Path(runs) / f"level{level.parent}"):
-            log(f"level {level.number} starts from level {level.parent}'s population")
-        else:
-            log(f"level {level.number}: no level {level.parent} run to build on, starting afresh")
-    path = model_path(level.number, models)
-    trainer.run().save(path)
-    log(f"saved {path}")
-    return path
+def train(
+    spec: Spec,
+    config: Config,
+    stop: Stop,
+    out: Path,
+    *,
+    runs: Path = Path("runs"),
+    league: Sequence[Model] = (),
+    start_from: str | None = None,
+    fresh: bool = False,
+    log=say,
+) -> Model:
+    """Train until `stop`, keep the champion in `out`, and return it.
+
+    A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
+    can start from the final population of another one of the same shape.
+    """
+    opponents = [m.agent(search=False) for m in league]
+    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, log)
+    if not fresh and trainer.resume():
+        log(f"{spec.name}: continuing after generation {trainer.generation}")
+        if trainer.progress() >= 1:
+            log(f"{spec.name}: already trained this far; raise the limit to train further")
+    elif start_from:
+        trainer.inherit(Path(runs) / start_from)
+        log(f"{spec.name}: starting from the population of {start_from}")
+    model = trainer.run()
+    model.save(out)
+    log(f"saved {out}")
+    return model

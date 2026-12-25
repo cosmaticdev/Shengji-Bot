@@ -28,6 +28,7 @@ include = ["shengji_bot*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # for train_levels.py
 
 [tool.ruff]
 line-length = 100
@@ -36,4 +37,4 @@ line-length = 100
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["shengji_bot"]
+known-first-party = ["shengji_bot", "train_levels"]

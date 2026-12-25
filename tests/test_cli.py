@@ -1,7 +1,7 @@
 import pytest
 
 from shengji_bot.cards import name, names, parse
-from shengji_bot.cli import main, parse_format
+from shengji_bot.cli import main, parse_format, parse_time
 from shengji_bot.engine.agent import Agent, Player
 from shengji_bot.match import ACE, Match
 from shengji_bot.play import Terminal
@@ -58,6 +58,29 @@ def test_formats():
     for bad in ("4", "5p2d", "9p4d", "4p2d-x", "4p1d"):
         with pytest.raises(Exception, match="decks|formats|-ff"):
             parse_format(bad)
+
+
+def test_times():
+    assert [parse_time(t) for t in ("90s", "45m", "1h30m", "0.5h")] == [90, 2700, 5400, 1800]
+    for bad in ("", "10", "0m", "1d", "2 hours"):
+        with pytest.raises(Exception, match="write times"):
+            parse_time(bad)
+
+
+def test_train_and_export_commands(tmp_path, capsys):
+    pytest.importorskip("torch")
+    where = ["--models", str(tmp_path), "--runs", str(tmp_path / "runs")]
+    small = "--population 2 --rounds 4000 --hidden 8 --setup-hidden 8 --device cpu --tier 1"
+    with pytest.raises(SystemExit, match="when to stop"):
+        main(["train", "mine", *where])
+    with pytest.raises(SystemExit, match="name"):
+        main(["train", "rules", "--time", "1s", *where])
+    assert main(["train", "mine", "--time", "1s", *small.split(), *where]) == 0
+    assert main(["bench", "mine", "--rounds", "5", "--models", str(tmp_path)]) == 0
+    out = tmp_path / "mine.safetensors"
+    assert main(["export", "mine", str(out), "--models", str(tmp_path)]) == 0 and out.exists()
+    with pytest.raises(SystemExit, match="ending in"):
+        main(["export", "mine", str(tmp_path / "mine.txt"), "--models", str(tmp_path)])
 
 
 def test_tournament_and_bench_commands(capsys):

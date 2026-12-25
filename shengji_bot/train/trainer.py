@@ -49,6 +49,10 @@ class Config:
 say = partial(print, flush=True)
 
 
+class CheckpointError(ValueError):
+    """A saved run does not fit the requested settings."""
+
+
 class Trainer:
     def __init__(self, level: Level, config: Config, run_dir: Path, league=(), log=say):
         self.level, self.cfg, self.log = level, config, log
@@ -276,7 +280,10 @@ class Trainer:
     def _load_population(self, path: Path) -> dict:
         state = torch.load(path, map_location="cpu", weights_only=True)
         if len(state["genes"]) != self.cfg.population:
-            raise ValueError(f"{path} holds a population of {len(state['genes'])}")
+            raise CheckpointError(
+                f"{path} holds a population of {len(state['genes'])}, not {self.cfg.population}:"
+                " pass a matching --population, or another --runs folder"
+            )
         self.play_net.load(state["play"])
         self.setup_net.load(state["setup"])
         self.genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
@@ -296,7 +303,7 @@ class Trainer:
             return False
         state = self._load_population(path)
         if state["level"] != self.level.number:
-            raise ValueError(f"{path} belongs to level {state['level']}")
+            raise CheckpointError(f"{path} belongs to level {state['level']}")
         self.rng.bit_generator.state = state["rng"]
         self.generation, self.rounds = state["generation"], state["rounds"]
         self.snapshots = [
@@ -314,6 +321,8 @@ def train_level(
         path = model_path(lower, models)
         if path.exists():
             league.append(Model.load(path).agent(search=False))
+        else:
+            log(f"level {level.number}: training without level {lower}, as {path} does not exist")
     trainer = Trainer(level, config, Path(runs) / f"level{level.number}", league, log)
     if resume and trainer.resume():
         log(f"resuming level {level.number} after generation {trainer.generation}")

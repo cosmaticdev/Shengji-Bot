@@ -14,7 +14,7 @@ dependencies = ["numpy>=2.0"]
 
 [project.optional-dependencies]
 train = ["torch>=2.5"]
-dev = ["pytest>=8", "ruff>=0.8", "torch>=2.5"]
+dev = ["pytest>=8", "ruff>=0.8", "torch>=2.5", "cython>=3.1", "setuptools>=77"]
 
 [project.scripts]
 shengji = "shengji_bot.cli:main"
@@ -34,3 +34,6 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["shengji_bot"]

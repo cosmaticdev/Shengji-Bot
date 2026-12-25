@@ -1,8 +1,7 @@
 """Play against the bots in a terminal."""
 
-from shengji_bot.engine.agent import Player
-
 from shengji_bot.cards import RANKS, SUITS, name, names, parse_many
+from shengji_bot.engine.agent import Player
 from shengji_bot.match import Match
 
 HELP = """Cards are written rank then suit letter: 10h, Ks, 5d, Ac; jokers are sj and bj.
@@ -39,13 +38,16 @@ def show_hand(table, seat) -> str:
 
 
 class Terminal:
-    def __init__(self, bots, players=4, decks=2, finding_friends=False, seed=None, ask=input):
-        """bots[i] is the Agent in seat i + 1; you sit in seat 0."""
+    def __init__(
+        self, bots, players=4, decks=2, finding_friends=False, seed=None, ask=input, adviser=None
+    ):
+        """bots[i] is the Agent in seat i + 1; you sit in seat 0. The adviser gives hints."""
         self.match = Match(players, decks, finding_friends)
         self.seed = seed
         self.players = {
             i + 1: Player(b, None if seed is None else seed + i) for i, b in enumerate(bots)
         }
+        self.adviser = Player(adviser or bots[0], seed)
         self.ask = ask
 
     def prompt(self, table, text):
@@ -67,7 +69,7 @@ class Terminal:
         if table.phase != "play":
             print("Hints are for playing cards.")
             return
-        for cards, value in self.players[1].rank_plays(table)[:3]:
+        for cards, value in self.adviser.rank_plays(table)[:3]:
             print(f"  {names(cards):24} value {value:+.2f}")
 
     def who(self, seat):

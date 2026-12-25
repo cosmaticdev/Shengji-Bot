@@ -4,17 +4,17 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from shengji_bot.engine.agent import Agent
 
 import shengji_bot
 from shengji_bot import evaluate
+from shengji_bot.engine.agent import Agent
 from shengji_bot.levels import LEVELS, Model, load_level, model_path
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
 from shengji_bot.train.learner import PopulationNet  # noqa: E402
-from shengji_bot.train.trainer import Config, Trainer, train_level  # noqa: E402
+from shengji_bot.train.trainer import CheckpointError, Config, Trainer, train_level  # noqa: E402
 
 TINY = replace(LEVELS[4], hidden=(16, 16), setup_hidden=(8,), generations=2, rounds=600)
 
@@ -127,3 +127,11 @@ def test_compare_is_fair_and_detects_strength():
 def test_elo_orders_players():
     ratings = evaluate.elo(np.array([[0.5, 0.7, 0.9], [0.3, 0.5, 0.7], [0.1, 0.3, 0.5]]))
     assert ratings[0] > ratings[1] > ratings[2] and abs(ratings.sum()) < 1e-6
+
+
+def test_checkpoints_need_the_same_population(tmp_path):
+    Trainer(TINY, tiny_config(), tmp_path).save()
+    other = tiny_config()
+    other.population = 4
+    with pytest.raises(CheckpointError, match="--population"):
+        Trainer(TINY, other, tmp_path).resume()

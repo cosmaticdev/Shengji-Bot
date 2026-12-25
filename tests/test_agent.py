@@ -2,6 +2,7 @@ import random
 
 import numpy as np
 import pytest
+
 from shengji_bot.engine.agent import Agent, Player, run_rounds
 from shengji_bot.engine.features import DIMS, play_features, state_features
 from shengji_bot.engine.game import Table

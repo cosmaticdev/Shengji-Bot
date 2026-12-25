@@ -1,8 +1,8 @@
 import pytest
-from shengji_bot.engine.agent import Agent, Player
 
-from shengji_bot.cards import name, parse
+from shengji_bot.cards import name, names, parse
 from shengji_bot.cli import main, parse_format
+from shengji_bot.engine.agent import Agent, Player
 from shengji_bot.match import ACE, Match
 from shengji_bot.play import Terminal
 
@@ -67,3 +67,16 @@ def test_tournament_and_bench_commands(capsys):
     assert "rounds/s" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main(["tournament", "9x"])
+
+
+def test_hints_come_from_the_adviser(capsys):
+    """Not from whichever bot happens to sit in seat 1."""
+    weak, strong = Agent("random"), Agent("rules")
+    game = Terminal([weak] * 3, seed=1, adviser=strong)
+    table = game.match.deal(1)
+    player = Player(strong, 0)
+    while table.phase != "play":
+        player.act(table)
+    game.hint(table)
+    best = names(player.rank_plays(table)[0][0])
+    assert capsys.readouterr().out.split("value")[0].strip() == best

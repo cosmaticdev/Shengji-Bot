@@ -1,4 +1,5 @@
 import pytest
+
 from shengji_bot.engine.features import state_features
 from shengji_bot.engine.game import Table
 from shengji_bot.engine.rules import Rules

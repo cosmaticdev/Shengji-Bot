@@ -1,6 +1,7 @@
 import random
 
 import pytest
+
 from shengji_bot.engine.game import Table, levels_for
 from shengji_bot.engine.moves import candidates
 

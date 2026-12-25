@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
 from shengji_bot.engine.rules import Rules
 
 ORACLE = Path(__file__).parents[1] / "tools/oracle/target/release/shengji-oracle"

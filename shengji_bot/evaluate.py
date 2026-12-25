@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
+
 from shengji_bot.engine.agent import Agent, run_rounds
 
 # (players, decks, finding friends): share of rounds.

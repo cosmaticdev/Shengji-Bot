@@ -8,9 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from shengji_bot.engine.agent import Agent, run_rounds
 
 from shengji_bot import evaluate
+from shengji_bot.engine.agent import Agent, run_rounds
 from shengji_bot.levels import LEVELS, load_level
 
 
@@ -33,7 +33,7 @@ def parse_format(text: str) -> tuple[int, int, int]:
 
 def cmd_train(args) -> int:
     try:
-        from shengji_bot.train.trainer import Config, train_level
+        from shengji_bot.train.trainer import CheckpointError, Config, train_level
     except ImportError:
         sys.exit("training needs PyTorch: pip install 'shengji-bot[train]'")
     config = Config(population=args.population, device=args.device, seed=args.seed)
@@ -46,7 +46,10 @@ def cmd_train(args) -> int:
             generations=args.generations or level.generations,
             rounds=args.rounds or level.rounds,
         )
-        train_level(level, config, args.runs, args.models, resume=not args.fresh)
+        try:
+            train_level(level, config, args.runs, args.models, resume=not args.fresh)
+        except CheckpointError as error:
+            sys.exit(str(error))
     return 0
 
 
@@ -92,7 +95,9 @@ def cmd_play(args) -> int:
         raise SystemExit(f"give one level, or one for each of the {players - 1} bots")
     agents = {n: load_level(n, args.models).agent() for n in set(levels)}
     seats = levels * (players - 1) if len(levels) == 1 else levels
-    Terminal([agents[n] for n in seats], players, decks, bool(ff), args.seed).run()
+    bots = [agents[n] for n in seats]
+    adviser = agents[max(levels)]
+    Terminal(bots, players, decks, bool(ff), args.seed, adviser=adviser).run()
     return 0
 
 
@@ -131,7 +136,7 @@ def main(argv=None) -> int:
     p = command("train", cmd_train, "Train levels by population-based self-play.")
     p.add_argument("--level", type=int, nargs="+", choices=LEVELS, help="default: all, in order")
     p.add_argument("--generations", type=positive, help="override the level's own setting")
-    p.add_argument("--rounds", type=positive, help="self-play rounds per generation")
+    p.add_argument("--rounds", type=positive, help="per generation, in steps of 4,000")
     p.add_argument("--population", type=positive, default=6)
     p.add_argument("--format", type=parse_format, nargs="+", help="e.g. 4p2d 5p2d-ff")
     p.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
@@ -159,6 +164,8 @@ def main(argv=None) -> int:
         return args.run(args)
     except FileNotFoundError as error:
         sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit("\nstopped")
 
 
 if __name__ == "__main__":

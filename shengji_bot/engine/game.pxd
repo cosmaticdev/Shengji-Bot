@@ -37,6 +37,7 @@ ctypedef struct Round:
     Bid bid
     int8_t bid_no           # number of bids so far
     int8_t asked[MAXN]      # bid_no when each seat last chose, or -1
+    int8_t redeals          # opening deals on which nobody bid
     int8_t closing          # consecutive seats that passed after the last card
 
     uint8_t hand[MAXN][NCARD]

@@ -121,7 +121,7 @@ cdef void _take_kitty(Round* R, Rng* g) noexcept nogil:
     cdef int i, c, tail = R.ncards - R.ksize
     c = R.bid.card if R.bid.seat >= 0 else R.deck[tail]
     if R.landlord < 0:
-        R.landlord = R.bid.seat
+        R.landlord = R.bid.seat if R.bid.seat >= 0 else R.starter
     trump_init(&R.T, R.rank, -1 if c >= SMALL_JOKER else c // 13)
     for i in range(tail, R.ncards):
         R.hand[R.landlord][R.deck[i]] += 1
@@ -136,9 +136,13 @@ cdef void _take_kitty(Round* R, Rng* g) noexcept nogil:
     R.turn = R.landlord
 
 
+cdef enum:
+    MAX_REDEALS = 20
+
+
 cdef void round_draw(Round* R, Rng* g) noexcept nogil:
     """Deal until somebody has a bid worth asking about, or drawing is over."""
-    cdef int seat, card, tail = R.ncards - R.ksize
+    cdef int seat, card, redeals, tail = R.ncards - R.ksize
     cdef Bid opts[MAXB]
     while R.drawn < tail:
         seat = (R.starter + R.drawn) % R.n
@@ -159,9 +163,12 @@ cdef void round_draw(Round* R, Rng* g) noexcept nogil:
             R.turn = seat
             return
         R.closing += 1
-    if R.bid.seat < 0 and R.landlord < 0:
-        # Nobody bid in the opening round: deal again.
+    if R.bid.seat < 0 and R.landlord < 0 and R.redeals < MAX_REDEALS:
+        # Nobody bid in the opening round: deal again. The limit keeps players who
+        # never bid from dealing forever; after it, the first to draw becomes landlord.
+        redeals = R.redeals + 1
         round_init(R, R.n, R.d, R.ff, R.rank, -1, g)
+        R.redeals = redeals
         round_draw(R, g)
         return
     _take_kitty(R, g)

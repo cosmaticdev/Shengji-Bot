@@ -172,6 +172,36 @@ def test_bidding_rules():
     assert seen_reinforce and seen_overturn
 
 
+def options(table):
+    return [sorted(o) for o in candidates(table)]
+
+
+def test_bots_may_discard_trumps_to_save_points():
+    void = [D + 8, D + 11, C + 8, C + 11, H + 1, H + 2, H + 4, H + 5, H + 6, H + 7]
+    rest = [D + 1, D + 2, D + 4, D + 5, D + 6, D + 7, C + 1, C + 2]
+    t = deal([S + 12, S + 12, *rest], void, [S + 1, S + 2, *rest], [S + 4, S + 5, *rest], suit=1,
+             decks=4)  # fmt: skip
+    t.play([S + 12, S + 12])
+    assert [H + 1, H + 2] in options(t)
+
+
+def test_bots_can_overruff_a_throw_cheaply():
+    rest = [D + 1, D + 2, D + 4, D + 5, D + 6, D + 7, C + 1, C + 2]
+    ruff = [H + 1, H + 2, H + 4, H + 6, H + 7, H + 9, H + 10, H + 12, SJ, BJ]
+    t = deal([S + 12, S + 11, *rest], [H + 5, H + 8, *rest], [S + 1, S + 2, *rest], ruff, suit=1,
+             decks=4)  # fmt: skip
+    for cards in ([S + 12, S + 11], [H + 5, H + 8], [S + 1, S + 2]):
+        assert t.play(cards) == sorted(cards)
+    assert [H + 6, H + 9] in options(t)
+
+
+def test_opening_round_ends_even_if_nobody_ever_bids():
+    t = Table(seed=3)
+    while t.phase == "draw":
+        t.pass_bid()
+    assert t.phase == "bury" and t.landlord is not None
+
+
 def test_bad_setups_are_rejected():
     for kw in ({"players": 5}, {"players": 9}, {"decks": 1}, {"rank": 13}, {"landlord": 4}):
         with pytest.raises(ValueError):

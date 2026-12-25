@@ -17,10 +17,13 @@ from shengji_bot.engine.game cimport Table
 from shengji_bot.engine.rules cimport (
     MAXI,
     MAXT,
+    MAXU,
     NES,
     TRUMP,
     Format,
     Req,
+    Unit,
+    beats,
     binding_req,
     card_points,
     decompose,
@@ -174,6 +177,11 @@ cdef void _fill(Trump* T, uint8_t* pool, Play* base, int need, Moves* M) noexcep
     _greedy(&P, base, need, M)
     for i in range(P.n):
         P.key[i] = low[i]
+    _greedy(&P, base, need, M)
+    # Never points, even at the price of trumps.
+    for i in range(P.n):
+        v = card_points(P.card[i])
+        P.key[i] = low[i] + (400 if v == 10 else 300 if v == 5 else 0)
     _greedy(&P, base, need, M)
     # As many points as possible (for a partner who is winning), tens before kings.
     for i in range(P.n):
@@ -374,6 +382,68 @@ cdef void _lead_moves(Round* R, int seat, int tier, Moves* M) noexcept nogil:
 
 # -------------------------------------------------------------------------- following
 
+cdef bint _take_run(Trump* T, int8_t* cnt, int w, int left, int at, Play* p) noexcept nogil:
+    """Move a trump group, or a run of `left` groups, from cnt to p."""
+    cdef int s
+    if cnt[at] < w:
+        return False
+    cnt[at] -= w
+    _push(T, TRUMP, at, w, p)
+    if left == 1:
+        return True
+    for s in range(T.nsucc[TRUMP][at]):
+        if _take_run(T, cnt, w, left - 1, T.succ[TRUMP][at][s], p):
+            return True
+    cnt[at] += w
+    p.n -= w
+    return False
+
+
+cdef void _cheapest_overruff(Round* R, int8_t* trumps, Moves* M) noexcept nogil:
+    """Add the lowest trumps that beat an earlier ruff of a throw, unit by unit."""
+    cdef Trump* T = &R.T
+    cdef int8_t cnt[MAXI]
+    cdef bint used[MAXU]
+    cdef Format out
+    cdef Play p
+    cdef Unit* u
+    cdef Unit* v
+    cdef int i, k, b
+    cdef bint ok
+    memcpy(cnt, trumps, MAXI)
+    memset(used, 0, sizeof(used))
+    p.n = 0
+    for k in range(R.win.nu):
+        b = -1
+        for i in range(R.win.nu):  # longest, then widest, then strongest unit to beat
+            if used[i]:
+                continue
+            if b < 0:
+                b = i
+                continue
+            u = &R.win.u[i]
+            v = &R.win.u[b]
+            if u.len != v.len:
+                ok = u.len > v.len
+            elif u.w != v.w:
+                ok = u.w > v.w
+            else:
+                ok = T.pos[u.c[0]] > T.pos[v.c[0]]
+            if ok:
+                b = i
+        used[b] = True
+        ok = False
+        for i in range(T.n[TRUMP]):
+            if (T.opos[TRUMP][i] > T.pos[R.win.u[b].c[0]]
+                    and _take_run(T, cnt, R.win.u[b].w, R.win.u[b].len, i, &p)):
+                ok = True
+                break
+        if not ok:
+            return
+    if beats(T, &R.lead, &R.win, &p, &out):
+        _add(M, &p)
+
+
 cdef void _follow_moves(Cache* cache, Round* R, int seat, Moves* M) noexcept nogil:
     cdef Trump* T = &R.T
     cdef Format* f = &R.lead
@@ -401,6 +471,8 @@ cdef void _follow_moves(Cache* cache, Round* R, int seat, Moves* M) noexcept nog
     if have == 0 and f.suit != TRUMP and need > 1:
         trumps = suit_counts(T, R.hand[seat], TRUMP, cnt)
         if trumps >= need:
+            if R.win.suit == TRUMP and f.nu > 1:
+                _cheapest_overruff(R, cnt, M)
             _meet(T, TRUMP, cnt, &requirements(cache, f).r[0], need, 48, M)
     memcpy(pool, R.hand[seat], NCARD)
     for c in range(NCARD):

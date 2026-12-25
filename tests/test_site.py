@@ -19,7 +19,8 @@ from shengji_bot.engine.moves import candidates
 from shengji_bot.house import CHOICES, HouseRules, random_rules, ranks_in
 from shengji_bot.match import Match
 
-SITE = Path(__file__).parents[1] / "tools/oracle/target/release/site"
+EXE = ".exe" if os.name == "nt" else ""
+SITE = Path(__file__).parents[1] / f"tools/oracle/target/release/site{EXE}"
 ROUNDS = int(os.environ.get("SITE_ROUNDS", 60))
 SEED = int(os.environ.get("SITE_SEED", 0))
 
@@ -64,7 +65,7 @@ SUITS = {"♤": 0, "♡": 1, "♢": 2, "♧": 3}
 
 class Original:
     def __init__(self):
-        self.run = subprocess.Popen([SITE], stdin=-1, stdout=-1, text=True, bufsize=1)
+        self.run = subprocess.Popen([SITE], stdin=-1, stdout=-1, encoding="utf-8", bufsize=1)
 
     def ask(self, **question):
         self.run.stdin.write(json.dumps(question) + "\n")

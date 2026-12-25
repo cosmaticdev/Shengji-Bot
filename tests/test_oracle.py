@@ -16,7 +16,8 @@ from shengji_bot.engine.game import Table, levels_for
 from shengji_bot.engine.rules import Rules
 from shengji_bot.house import CHOICES, PAGE, HouseRules
 
-ORACLE = Path(__file__).parents[1] / "tools/oracle/target/release/shengji-oracle"
+EXE = ".exe" if os.name == "nt" else ""
+ORACLE = Path(__file__).parents[1] / f"tools/oracle/target/release/shengji-oracle{EXE}"
 CASES = int(os.environ.get("ORACLE_CASES", 4000))
 
 pytestmark = pytest.mark.skipif(not ORACLE.exists(), reason="Rust oracle not built")
@@ -24,7 +25,7 @@ pytestmark = pytest.mark.skipif(not ORACLE.exists(), reason="Rust oracle not bui
 
 def ask(queries):
     text = "\n".join(json.dumps(q) for q in queries)
-    run = subprocess.run([ORACLE], input=text, capture_output=True, text=True, check=True)
+    run = subprocess.run([ORACLE], input=text, capture_output=True, encoding="utf-8", check=True)
     return [json.loads(line) for line in run.stdout.splitlines()]
 
 

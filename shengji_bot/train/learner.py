@@ -2,8 +2,7 @@
 
 Every weight has a leading population axis, so one matrix multiplication steps all
 members at once while each keeps its own learning rate. The network predicts the three
-parts of a round's outcome (win, levels, points); a member's `goal` says how much it
-cares about each, and is folded into the last layer when the member plays.
+parts of a round's outcome (win, levels, points).
 """
 
 import torch
@@ -47,10 +46,14 @@ class PopulationNet:
                 x = torch.relu(x)
         return x
 
-    def step(self, x, y, lr):
-        """One Adam step on raw byte features. `lr` has one entry per member."""
+    def step(self, x, y, lr, weight=None):
+        """One Adam step on raw byte features. `lr` has one entry per member.
+
+        `weight` (members, batch) is each row's share of the loss; equal if not given.
+        """
         x = x.float() / DIMS["one"]
-        loss = (self.forward(x) - y).square().mean(dim=(1, 2))
+        loss = (self.forward(x) - y).square().mean(dim=2)
+        loss = loss.mean(dim=1) if weight is None else (loss * weight).sum(dim=1)
         grads = torch.autograd.grad(loss.sum(), self.params)
         self.steps += 1
         t = self.steps
@@ -83,19 +86,15 @@ class PopulationNet:
                     p[target] += jitter
                     a[target] += jitter
 
-    def export(self, goals, averaged: bool):
-        """Per member, [(weights, biases)] with the heads combined by its goal."""
+    def export(self, averaged: bool):
+        """Per member, [(weights, biases)]."""
         weights = self.average if averaged else self.params
         # Copied, because on the CPU numpy() would share memory with the live weights.
         source = [t.detach().cpu().numpy().copy() for t in weights]
-        out = []
-        for m, goal in enumerate(goals):
-            layers = [(source[i][m], source[i + 1][m, 0]) for i in range(0, len(source), 2)]
-            w, b = layers[-1]
-            g = torch.tensor(goal, dtype=torch.float32).numpy()
-            layers[-1] = ((w @ g)[:, None], (b @ g)[None])
-            out.append(layers)
-        return out
+        return [
+            [(source[i][m], source[i + 1][m, 0]) for i in range(0, len(source), 2)]
+            for m in range(len(source[0]))
+        ]
 
     def state(self):
         groups = ("params", "moment1", "moment2", "average")

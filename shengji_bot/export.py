@@ -2,7 +2,8 @@
 
 Weights are float32 and shaped (outputs, inputs), as in torch.nn.Linear. Each network is
 a plain stack of linear layers with ReLU between them. It takes the byte features of
-engine/features.pyx divided by 100 and returns one number, the value of an action.
+engine/features.pyx divided by 100 and returns the expected (win, levels, points) after an
+action, each from -1 to 1. The bot plays the action with the best average, weighted by `goal`.
 """
 
 import json

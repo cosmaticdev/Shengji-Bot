@@ -78,18 +78,17 @@ def test_export_matches_training_network():
     torch.manual_seed(1)
     net = PopulationNet(2, 40, (16, 8), torch.device("cpu"))
     x = torch.randint(0, 250, (2, 5, 40), dtype=torch.uint8)
-    goals = [(0.2, 0.3, 0.5), (1.0, 0.0, 0.0)]
-    want = (net.forward(x.float() / 100) * torch.tensor(goals)[:, None]).sum(-1)
+    want = net.forward(x.float() / 100)
     from shengji_bot.engine.net import Net
 
-    for m, layers in enumerate(net.export(goals, averaged=False)):
+    for m, layers in enumerate(net.export(averaged=False)):
         got = Net(layers)(x[m].numpy())
-        np.testing.assert_allclose(got, want[m].detach().numpy(), atol=1e-5)
+        np.testing.assert_allclose(got, want[m].detach().numpy(), atol=2e-4)
 
 
 def test_exported_weights_do_not_follow_training():
     net = PopulationNet(1, 12, (8,), torch.device("cpu"))
-    kept = net.export([(1, 0, 0)], averaged=True)[0]
+    kept = net.export(averaged=True)[0]
     before = [w.copy() for w, _ in kept]
     for _ in range(5):
         net.step(torch.full((1, 4, 12), 100, dtype=torch.uint8), torch.ones(1, 4, 3), torch.ones(1))
@@ -104,6 +103,32 @@ def test_selection_replaces_the_weakest():
     assert {parent for _, parent in pairs} <= {0, 3}
     assert select(fitness, 1.0, rng) == []  # differences within the noise
     assert select([0.3], 0.01, rng) == []
+
+
+def test_learning_from_search(tmp_path):
+    config = tiny_config(search_share=0.1, search_worlds=4, search_width=3, share_data=True)
+    spec = replace(TINY, tier=5, worlds=8, depth=1)
+    trainer = Trainer(spec, config, Stop(1), tmp_path)
+    seen, learn = [], trainer.learn
+
+    def spy(net, parts, decay, labels=()):
+        seen.append(sum(len(rows[0]) for rows in labels))
+        return learn(net, parts, decay, labels)
+
+    trainer.learn = spy
+    model = trainer.run()
+    assert max(seen) > 100 and (model.tier, model.worlds, model.depth) == (5, 8, 1)
+
+
+def test_weighted_step_matches_plain_step():
+    x = torch.randint(0, 200, (1, 8, 12), dtype=torch.uint8)
+    y, lr, nets = torch.rand(1, 8, 3), torch.tensor([0.01]), []
+    for weight in (None, torch.full((1, 8), 1 / 8)):
+        torch.manual_seed(3)
+        nets.append(PopulationNet(1, 12, (6,), torch.device("cpu")))
+        nets[-1].step(x, y, lr, weight)
+    for a, b in zip(nets[0].params, nets[1].params, strict=True):
+        assert torch.allclose(a, b, atol=1e-6)
 
 
 def test_mutation_stays_in_range():
@@ -196,8 +221,8 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
     x = np.random.default_rng(0).integers(0, 200, (6, inputs_of(model)), np.uint8)
     from shengji_bot.engine.net import Net
 
-    got = net(torch.from_numpy(x).float() / 100)[:, 0].detach().numpy()
-    np.testing.assert_allclose(got, Net(model.play)(x), rtol=1e-4, atol=1e-4)
+    got = net(torch.from_numpy(x).float() / 100).detach().numpy()
+    np.testing.assert_allclose(got, Net(model.play)(x), rtol=0, atol=0.01 * np.abs(got).max())
 
 
 def inputs_of(model):

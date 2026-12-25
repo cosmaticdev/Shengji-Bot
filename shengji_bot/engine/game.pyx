@@ -371,6 +371,7 @@ cdef void apply_play(Round* R, Play* play) noexcept nogil:
         c = p.c[i]
         R.hand[seat][c] -= 1
         R.seen[c] += 1
+        R.by[seat][c] += 1
         if R.known[seat][c]:
             R.known[seat][c] -= 1
         R.tpts += card_points(c)
@@ -606,11 +607,13 @@ cdef class Table:
         cdef Table t = self.with_hidden([self.hand(s) for s in range(self.R.n)], self.kitty())
         cdef int k, s, i
         memset(t.R.seen, 0, sizeof(t.R.seen))
+        memset(t.R.by, 0, sizeof(t.R.by))
         memset(t.R.nopair, 0, sizeof(t.R.nopair))
         for k in range(t.R.played):
             s = (t.R.leader + k) % t.R.n
             for i in range(t.R.plays[s].n):
                 t.R.seen[t.R.plays[s].c[i]] += 1
+                t.R.by[s][t.R.plays[s].c[i]] += 1
         t._log = []
         return t
 

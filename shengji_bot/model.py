@@ -11,7 +11,7 @@ from shengji_bot.engine.features import DIMS
 from shengji_bot.engine.net import Net
 
 BUNDLED = Path(__file__).parent / "models"
-FORMAT = 2  # bump when the file layout or the meaning of the features changes
+FORMAT = 3  # bump when the file layout or the meaning of the features changes
 NETS = ("play", "setup")
 
 
@@ -19,8 +19,10 @@ NETS = ("play", "setup")
 class Model:
     """`tier` is the information tier of engine/features.pyx: 4 counts cards.
 
-    `worlds` is how many sampled deals it plays out before each decision (0: none), and
-    `width` how many plays it compares that way.
+    The networks predict how the round ends (win, levels, points), and `goal` says how much
+    the bot cares about each. `worlds` is how many sampled deals it plays out before each
+    decision (0: none), `width` how many plays it compares that way, and `depth` how many of
+    its own choices it looks ahead (0: to the end of the round).
     """
 
     name: str
@@ -30,9 +32,10 @@ class Model:
     goal: tuple[float, float, float]
     worlds: int = 0
     width: int = 5
+    depth: int = 0
     info: dict | None = None  # how it was trained
 
-    def agent(self, *, eps: float = 0.0, slot: int = -1, search: bool = True) -> Agent:
+    def agent(self, *, eps: float = 0.0, slot: int = -1, search: bool = True, **kw) -> Agent:
         return Agent(
             "net",
             Net(self.play),
@@ -42,7 +45,9 @@ class Model:
             goal=self.goal,
             worlds=self.worlds if search else 0,
             width=self.width,
+            depth=self.depth,
             slot=slot,
+            **kw,
         )
 
     def meta(self) -> dict:

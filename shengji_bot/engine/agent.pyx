@@ -3,7 +3,10 @@
 An agent scores every candidate action with a value network and takes the best.
 With `worlds` > 0 it then double-checks its favourite plays: it deals the unseen
 cards at random in ways that fit everything known about the other hands, plays each
-deal to the end, and averages. The other hands are never looked at.
+deal on, and averages. The other hands are never looked at. With `depth` 0 every deal is
+played to the end. Otherwise it stops at the player's depth-th real choice, where the
+network's own estimate takes over, and half of the plays are dropped again and again so
+that the close ones get more deals.
 """
 
 import secrets
@@ -49,7 +52,7 @@ from shengji_bot.engine.game cimport (
     round_init,
 )
 from shengji_bot.engine.moves cimport MAXC, Moves, play_moves, unseen_cards
-from shengji_bot.engine.net cimport MAXH, CNet, Net, net_begin, net_finish, net_input
+from shengji_bot.engine.net cimport HEADS, MAXH, CNet, Net, net_begin, net_finish, net_input, real
 from shengji_bot.engine.rules cimport (
     MAXN,
     NCARD,
@@ -86,6 +89,8 @@ ctypedef struct CAgent:
     float goal[3]       # weights of (win, levels, points) in the value being learnt
     int worlds          # sampled deals per decision, 0 for no search
     int width           # plays compared by search
+    int depth           # own choices looked ahead, 0 to play to the end
+    float often         # chance that a decision is searched
     int slot            # which learner gets this agent's decisions, or -1
 
 
@@ -94,10 +99,12 @@ ctypedef struct Scratch:
     Moves M
     Context C
     float q[MAXC]
-    float base[MAXH]
+    real base[MAXH]
     uint8_t state[PLAY_STATE]
     uint8_t action[MAXC][PLAY_ACTION]
     uint8_t setup[MAXO][SETUP_DIM]
+    float mean[MAXC][HEADS]     # what search found for each play, if deals[i] > 0
+    int deals[MAXC]
 
 
 # Decisions of one kind, waiting for the round's outcome.
@@ -106,6 +113,7 @@ ctypedef struct Tape:
     float* y            # outcome (win, levels, points)
     int16_t* slot
     int8_t* seat
+    float* weight       # labels only: deals behind each target
     int dim, n, cap
 
 
@@ -218,8 +226,9 @@ cdef void _tape_add(Tape* t, uint8_t* a, int na, uint8_t* b, int nb, int slot,
     memcpy(x, a, na)
     if nb:
         memcpy(x + na, b, nb)
-    t.slot[t.n] = slot
-    t.seat[t.n] = seat
+    if t.slot != NULL:
+        t.slot[t.n] = slot
+        t.seat[t.n] = seat
     t.n += 1
 
 
@@ -231,17 +240,27 @@ cdef int _argmax(float* q, int n, Rng* g) noexcept nogil:
     return best
 
 
-cdef float _run(CNet* net, uint8_t* x, int n) noexcept nogil:
-    cdef float acc[MAXH]
+cdef float _run(CAgent* A, CNet* net, uint8_t* x, int n) noexcept nogil:
+    cdef real acc[MAXH]
+    cdef float out[HEADS]
     net_begin(net, acc)
     net_input(net, x, 0, n, acc)
-    return net_finish(net, acc)
+    net_finish(net, acc, out)
+    return _value(A, out)
+
+
+cdef void _play_heads(Scratch* S, CAgent* A, int i, float* out) noexcept nogil:
+    """The play network's outputs for candidate i of an encoded position."""
+    cdef real acc[MAXH]
+    memcpy(acc, S.base, A.play.size[1] * sizeof(real))
+    net_input(A.play, S.action[i], PLAY_STATE, PLAY_ACTION, acc)
+    net_finish(A.play, acc, out)
 
 
 cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
     """List candidate plays in S.M and score them in S.q."""
-    cdef int i, seat = R.turn, h
-    cdef float acc[MAXH]
+    cdef int i, seat = R.turn
+    cdef float out[HEADS]
     play_moves(S.cache, R, seat, A.tier, &S.M)
     if S.M.n == 1:
         S.q[0] = 0
@@ -255,27 +274,31 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
         for i in range(S.M.n):
             S.q[i] = _rule_play(R, seat, &S.C, &S.M.p[i])
         return
-    h = A.play.size[1]
     net_begin(A.play, S.base)
     net_input(A.play, S.state, 0, PLAY_STATE, S.base)
     for i in range(S.M.n):
         encode_play(R, seat, &S.C, &S.M.p[i], S.action[i])
-        memcpy(acc, S.base, h * sizeof(float))
-        net_input(A.play, S.action[i], PLAY_STATE, PLAY_ACTION, acc)
-        S.q[i] = net_finish(A.play, acc)
+        _play_heads(S, A, i, out)
+        S.q[i] = _value(A, out)
 
 
 cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
-                     Tape* tape) noexcept nogil:
-    cdef int k
+                     Tape* tape, Tape* labels) noexcept nogil:
+    cdef int i, k
     score_plays(S, R, A, g)
     if S.M.n == 1:
         return 0
     if A.eps > 0 and rnd_unit(g) < A.eps:
         k = rnd_below(g, S.M.n)
     else:
-        if A.worlds > 0:
+        if A.worlds > 0 and (A.often >= 1 or rnd_unit(g) < A.often):
             search(S, S2, R, A, g)
+            if labels != NULL and A.slot >= 0:
+                for i in range(S.M.n):
+                    if S.deals[i] and labels.n < labels.cap:
+                        memcpy(labels.y + HEADS * <size_t>labels.n, S.mean[i], sizeof(S.mean[i]))
+                        labels.weight[labels.n] = S.deals[i]
+                        _tape_add(labels, S.state, PLAY_STATE, S.action[i], PLAY_ACTION, 0, 0)
         k = _argmax(S.q, S.M.n, g)
     if tape != NULL and A.slot >= 0:
         _tape_add(tape, S.state, PLAY_STATE, S.action[k], PLAY_ACTION, A.slot, R.turn)
@@ -290,7 +313,7 @@ cdef int _pick_setup(Scratch* S, int n, CAgent* A, Rng* g, Tape* tape,
         return 0
     if A.kind == NET:
         for i in range(n):
-            S.q[i] = _run(A.setup, S.setup[i], SETUP_DIM)
+            S.q[i] = _run(A, A.setup, S.setup[i], SETUP_DIM)
     elif A.kind == RANDOM:
         for i in range(n):
             S.q[i] = rnd_unit(g)
@@ -476,41 +499,81 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
     return True
 
 
+cdef void _play_on(Scratch* S, Round* W, CAgent* A, Rng* g, int me, int depth,
+                   float* out) noexcept nogil:
+    """Play a sampled deal on without search; what does `me` get out of it?"""
+    cdef int k, mine = 0
+    while W.phase == PLAY:
+        score_plays(S, W, A, g)
+        k = _argmax(S.q, S.M.n, g)
+        if depth and W.turn == me and S.M.n > 1:
+            mine += 1
+            if mine == depth:
+                _play_heads(S, A, k, out)
+                return
+        apply_play(W, &S.M.p[k])
+    outcome(W, me, out)
+
+
+cdef void _sort_plays(float* q, int* order, int n) noexcept nogil:
+    cdef int i, j, k
+    for i in range(1, n):
+        k = order[i]
+        j = i
+        while j > 0 and q[order[j - 1]] < q[k]:
+            order[j] = order[j - 1]
+            j -= 1
+        order[j] = k
+
+
 cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept nogil:
     """Refine S.q for the most promising plays by playing out sampled deals."""
     cdef int order[MAXC]
-    cdef double total[MAXC]
+    cdef float prior[MAXC]
+    cdef float out[HEADS]
     cdef Round W, base
     cdef CAgent P = A[0]
-    cdef float o[3]
-    cdef int i, j, k, w, t, me = R.turn, width = min(A.width, S.M.n)
+    cdef int i, j, k, w, t, deals, me = R.turn
+    cdef int left = min(A.width, S.M.n), stages = 1, budget
     P.worlds = 0
     P.eps = 0
     for i in range(S.M.n):
-        j = i
-        while j > 0 and S.q[order[j - 1]] < S.q[i]:
-            order[j] = order[j - 1]
-            j -= 1
-        order[j] = i
-    for k in range(width):
-        total[k] = 0
-    for w in range(A.worlds):
-        for t in range(9):
-            if _deal_world(R, me, g, t < 8, &base):
-                break
-        for k in range(width):
-            W = base
-            apply_play(&W, &S.M.p[order[k]])
-            while W.phase == PLAY:
-                score_plays(S2, &W, &P, g)
-                apply_play(&W, &S2.M.p[_argmax(S2.q, S2.M.n, g)])
-            outcome(&W, me, o)
-            total[k] += _value(A, o)
-    # The network's own estimate counts as a few extra samples.
-    for k in range(width):
-        S.q[order[k]] = (total[k] + 4 * S.q[order[k]]) / (A.worlds + 4)
-    for k in range(width, S.M.n):
+        order[i] = i
+        S.deals[i] = 0
+        prior[i] = S.q[i]
+    memset(S.mean, 0, S.M.n * sizeof(S.mean[0]))
+    _sort_plays(S.q, order, S.M.n)
+    for k in range(left, S.M.n):
         S.q[order[k]] = -1e9
+    if A.depth:
+        stages = 0
+        while (left - 1) >> stages:
+            stages += 1
+    budget = A.worlds * left
+    while True:
+        deals = max(1, budget // (stages * left))
+        for w in range(deals):
+            for t in range(9):
+                if _deal_world(R, me, g, t < 8, &base):
+                    break
+            for k in range(left):
+                i = order[k]
+                W = base
+                apply_play(&W, &S.M.p[i])
+                _play_on(S2, &W, &P, g, me, A.depth, out)
+                S.deals[i] += 1
+                for j in range(HEADS):
+                    S.mean[i][j] += (out[j] - S.mean[i][j]) / S.deals[i]
+        # The network's own estimate counts as a few extra samples.
+        for k in range(left):
+            i = order[k]
+            S.q[i] = (S.deals[i] * _value(A, S.mean[i]) + 4 * prior[i]) / (S.deals[i] + 4)
+        if not A.depth or left <= 2:
+            return
+        _sort_plays(S.q, order, left)
+        for k in range((left + 1) // 2, left):
+            S.q[order[k]] = -1e9
+        left = (left + 1) // 2
 
 
 # -------------------------------------------------------------------------- self-play
@@ -522,14 +585,14 @@ cdef void _finish_tape(Tape* t, int start, Round* R) noexcept nogil:
 
 
 cdef void play_round(Scratch* S, Scratch* S2, Round* R, CAgent** who, Rng* deal, Rng* g,
-                     Tape* plays, Tape* setups) noexcept nogil:
+                     Tape* plays, Tape* setups, Tape* labels) noexcept nogil:
     cdef Bid b
     cdef int card, skip, p0 = plays.n if plays != NULL else 0
     cdef int s0 = setups.n if setups != NULL else 0
     round_draw(R, deal)
     while R.phase != DONE:
         if R.phase == PLAY:
-            card = choose_play(S, S2, R, who[R.turn], g, plays)
+            card = choose_play(S, S2, R, who[R.turn], g, plays, labels)
             apply_play(R, &S.M.p[card])
         elif R.phase == DRAW:
             choose_bid(S, R, who[R.turn], g, setups, &b)
@@ -553,18 +616,18 @@ cdef class Agent:
 
     def __init__(self, str kind="net", Net play=None, Net setup=None, int tier=4,
                  float eps=0, goal=(1 / 3, 1 / 3, 1 / 3), int worlds=0, int width=5,
-                 int slot=-1):
+                 int slot=-1, int depth=0, float often=1):
         kinds = {"net": NET, "random": RANDOM, "rules": RULES}
         if kind not in kinds:
             raise ValueError(f"unknown agent kind {kind!r}")
-        if not 1 <= tier <= 4:
-            raise ValueError("tier must be 1..4")
+        if not 1 <= tier <= 5:
+            raise ValueError("tier must be 1..5")
         if worlds and tier < 4:
             raise ValueError("search deals out unseen cards, which takes card counting (tier 4)")
         if worlds and kind != "net":
             raise ValueError("search needs a network")
-        if worlds < 0 or width < 1:
-            raise ValueError("worlds must be >= 0 and width >= 1")
+        if worlds < 0 or width < 1 or depth < 0:
+            raise ValueError("worlds and depth must be >= 0 and width >= 1")
         if kind == "net":
             if play is None or setup is None:
                 raise ValueError("a net agent needs both networks")
@@ -581,18 +644,21 @@ cdef class Agent:
         self.c.worlds = worlds
         self.c.width = width
         self.c.slot = slot
+        self.c.depth = depth
+        self.c.often = often
 
 
 GAME_FIELDS = ("players", "decks", "finding_friends", "rank", "landlord", "seed")
 
 
 def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] seats,
-               int64_t seed, int play_cap=0, int setup_cap=0):
+               int64_t seed, int play_cap=0, int setup_cap=0, int label_cap=0):
     """Play one round per row of `games` (columns GAME_FIELDS; landlord -1 = open bid).
 
     seats[g, s] is the index of the agent in seat s. Releases the GIL, so call it from
-    several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups), where the
-    last two are (features, outcomes, slots) of recorded decisions or None.
+    several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups, labels).
+    plays and setups are (features, outcomes, slots) of recorded decisions, and labels are
+    (features, expected outcomes, deals) of plays that search looked at; None if not asked for.
     """
     cdef int n_games = games.shape[0], i, s, n = len(agents)
     cdef CAgent* pool
@@ -601,9 +667,10 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef Scratch* S2
     cdef Round* R
     cdef Rng deal, g
-    cdef Tape tp, ts
+    cdef Tape tp, ts, tl
     cdef Tape* ptp = NULL
     cdef Tape* pts = NULL
+    cdef Tape* ptl = NULL
     if games.shape[1] != 6 or seats.shape[1] != MAXN or seats.shape[0] != n_games:
         raise ValueError("bad shapes")
     for i in range(n_games):
@@ -625,7 +692,10 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef int16_t[::1] sk
     cdef int8_t[::1] pe
     cdef int8_t[::1] se
-    pa = sa = None
+    cdef uint8_t[:, ::1] lx
+    cdef float[:, ::1] ly
+    cdef float[::1] lw
+    pa = sa = la = None
     if play_cap > 0:
         pa = (np.empty((play_cap, PLAY_DIM), np.uint8), np.empty((play_cap, 3), np.float32),
               np.empty(play_cap, np.int16))
@@ -642,6 +712,13 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         ts.x, ts.y, ts.slot, ts.seat = &sx[0, 0], &sy[0, 0], &sk[0], &se[0]
         ts.dim, ts.n, ts.cap = SETUP_DIM, 0, setup_cap
         pts = &ts
+    if label_cap > 0:
+        la = (np.empty((label_cap, PLAY_DIM), np.uint8), np.empty((label_cap, HEADS), np.float32),
+              np.empty(label_cap, np.float32))
+        lx, ly, lw = la
+        tl.x, tl.y, tl.weight, tl.slot, tl.seat = &lx[0, 0], &ly[0, 0], &lw[0], NULL, NULL
+        tl.dim, tl.n, tl.cap = PLAY_DIM, 0, label_cap
+        ptl = &tl
     pool = <CAgent*>malloc(max(1, n) * sizeof(CAgent))
     S = _scratch()
     S2 = _scratch()
@@ -663,7 +740,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
                            games[i, 4], &deal)
                 for s in range(R.n):
                     who[s] = &pool[seats[i, s]]
-                play_round(S, S2, R, who, &deal, &g, ptp, pts)
+                play_round(S, S2, R, who, &deal, &g, ptp, pts, ptl)
                 for s in range(R.n):
                     outcome(R, s, &o[i, s, 0])
                 pv[i] = R.att
@@ -676,7 +753,9 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         pa = tuple(a[:tp.n] for a in pa)
     if sa is not None:
         sa = tuple(a[:ts.n] for a in sa)
-    return out, points, pa, sa
+    if la is not None:
+        la = tuple(a[:tl.n] for a in la)
+    return out, points, pa, sa, la
 
 
 cdef class Player:
@@ -735,7 +814,7 @@ cdef class Player:
         phase = table.phase
         if R.phase == PLAY:
             with nogil:
-                k = choose_play(self.S, self.S2, R, A, &self.g, NULL)
+                k = choose_play(self.S, self.S2, R, A, &self.g, NULL, NULL)
             cards = [self.S.M.p[k].c[i] for i in range(self.S.M.p[k].n)]
             return phase, table.play(cards)
         if R.phase == DRAW:

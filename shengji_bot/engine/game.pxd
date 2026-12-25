@@ -46,6 +46,7 @@ ctypedef struct Round:
 
     # Public knowledge accumulated during the round.
     uint8_t seen[NCARD]             # cards played
+    uint8_t by[MAXN][NCARD]         # and who played them
     uint8_t known[MAXN][NCARD]      # shown (bids, failed throws) and not yet played
     int8_t voids[MAXN][NES]
     int8_t nopair[MAXN][NES]

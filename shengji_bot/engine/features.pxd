@@ -6,7 +6,8 @@ from shengji_bot.engine.rules cimport NCARD, NES, Play
 cdef enum:
     ONE = 100           # features are bytes; this one stands for 1.0
     SLOTS = 58          # cards after relabelling suits (see View)
-    PLAY_STATE = 772
+    MEMORY = 5          # other players whose cards tier 5 remembers one by one
+    PLAY_STATE = 1352
     PLAY_ACTION = 204
     SETUP_DIM = 433
 

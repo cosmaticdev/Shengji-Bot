@@ -8,6 +8,8 @@ zero in training and in play.
     tier 3  + who has shown out of which suit, and (as landlord) the buried cards
     tier 4  + card counting: every card not yet accounted for, and who has run out
               of pairs in which suit
+    tier 5  + who played each card, and which cards players have shown but still hold
+              (for the next five players)
 
 Features are bytes in units of 1/ONE so that self-play can store them compactly;
 the network divides by ONE.
@@ -235,6 +237,18 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
         for i in range(NCARD):
             v += C.unseen[i] * card_points(i)
         x[3 * NES] = _q(v, 50 * R.d)
+    x += 3 * NES + 1
+
+    # -- tier 5: who played what --
+    if tier >= 5:
+        for k in range(1, min(R.n, MEMORY + 1)):
+            s = (seat + k) % R.n
+            for i in range(NCARD):
+                if R.by[s][i]:
+                    x[V.slot[i]] = _q(R.by[s][i], 2)
+                if R.known[s][i]:
+                    x[SLOTS + V.slot[i]] = _q(R.known[s][i], 2)
+            x += 2 * SLOTS
 
 
 cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexcept nogil:

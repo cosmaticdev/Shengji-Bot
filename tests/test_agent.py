@@ -14,7 +14,7 @@ PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
 def random_net(inputs, hidden=(32, 16), seed=0):
     rng = np.random.default_rng(seed)
-    sizes = [inputs, *hidden, 1]
+    sizes = [inputs, *hidden, 3]
     return Net(
         [
             (rng.normal(0, 0.3, (a, b)).astype(np.float32), rng.normal(0, 0.1, b))
@@ -78,7 +78,7 @@ def reshuffled(table, rng):
 
 def test_net_matches_numpy():
     rng = np.random.default_rng(3)
-    sizes = [50, 20, 10, 1]
+    sizes = [50, 20, 10, 3]
     layers = [
         (rng.normal(size=(a, b)).astype(np.float32), rng.normal(size=b).astype(np.float32))
         for a, b in zip(sizes, sizes[1:], strict=False)
@@ -90,10 +90,11 @@ def test_net_matches_numpy():
         if i < 2:
             want = np.maximum(want, 0)
     got = Net(layers)(np.ascontiguousarray(x, np.uint8))
-    np.testing.assert_allclose(got, want[:, 0], rtol=1e-4, atol=1e-4)
+    # Half precision where the CPU has it, so allow for its rounding.
+    np.testing.assert_allclose(got, want, rtol=0, atol=0.005 * np.abs(want).max())
 
 
-@pytest.mark.parametrize("tier", [1, 2, 3, 4])
+@pytest.mark.parametrize("tier", [1, 2, 3, 4, 5])
 def test_features_reveal_nothing_hidden(tier):
     rng = random.Random(tier)
     swapped = 0
@@ -114,9 +115,10 @@ def test_features_reveal_nothing_hidden(tier):
     assert swapped > 500
 
 
-def test_search_reads_nothing_hidden():
+@pytest.mark.parametrize("depth", [0, 2])
+def test_search_reads_nothing_hidden(depth):
     rng = random.Random(9)
-    agent = net_agent(worlds=4, width=3)
+    agent = net_agent(worlds=4, width=6, depth=depth, tier=5)
     for seed in range(12):
         table = midgame(rng, seed, tricks=3 + seed % 6)
         if table.phase != "play":
@@ -158,6 +160,10 @@ def test_only_counting_tiers_use_played_cards():
             assert (state_features(table, me, tier) == state_features(forgot, me, tier)).all()
             assert candidates(table, tier) == candidates(forgot, tier)
         differs += (state_features(table, me, 4) != state_features(forgot, me, 4)).any()
+        # Tier 5 also knows who played what: erasing it changes the last block.
+        new = slice(772, None)
+        assert not state_features(table, me, 4)[new].any()
+        assert (state_features(table, me, 5)[new] != state_features(forgot, me, 5)[new]).any()
     assert differs > 20
 
 
@@ -167,7 +173,7 @@ def test_tiers_only_add_information():
         table = midgame(rng, seed)
         if table.phase != "play":
             continue
-        layers = [state_features(table, table.turn, t) for t in (1, 2, 3, 4)]
+        layers = [state_features(table, table.turn, t) for t in (1, 2, 3, 4, 5)]
         for low, high in zip(layers, layers[1:], strict=False):
             assert (high[low > 0] == low[low > 0]).all()
 
@@ -184,7 +190,8 @@ def test_run_rounds_is_reproducible_and_zero_sum():
 
 def test_recorded_decisions():
     agents = [net_agent(slot=3), Agent("rules")]
-    out, _, plays, setups = run_rounds(agents, games(30), seats(30), 1, 20000, 20000)
+    out, _, plays, setups, labels = run_rounds(agents, games(30), seats(30), 1, 20000, 20000)
+    assert labels is None
     x, y, slot = plays
     assert x.shape[1] == PLAY_DIM and len(x) == len(y) == len(slot) > 300
     assert (slot == 3).all() and (np.abs(y) <= 1).all()
@@ -192,6 +199,17 @@ def test_recorded_decisions():
     assert len(setups[0]) > 30 * 8 / 2  # landlords bury eight cards
     # The buffer never overflows.
     assert len(run_rounds(agents, games(30), seats(30), 1, 100, 10)[2][0]) == 100
+
+
+def test_labels_estimate_what_happens():
+    """Search labels average close to the outcomes of the rounds they were taken from."""
+    agents = [net_agent(slot=0, worlds=6, width=4, depth=1, often=0.2), Agent("rules")]
+    *_, labels = run_rounds(agents, games(60), seats(60), 2, 9000, 0, 9000)
+    x, y, deals = labels
+    assert x.shape == (len(y), PLAY_DIM) and y.shape[1] == 3 and len(y) > 500
+    assert deals.min() >= 1 and deals.max() > 6  # the close plays got more deals
+    again = agents[0].play_net(x)
+    assert np.corrcoef(again[:, 0], y[:, 0])[0, 1] > 0.2
 
 
 @pytest.mark.parametrize("config", [(5, 2, 1), (6, 3, 0), (6, 3, 1), (7, 3, 1), (8, 4, 1)])

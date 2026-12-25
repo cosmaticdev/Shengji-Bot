@@ -12,7 +12,7 @@ import json
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
@@ -33,8 +33,7 @@ PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 class Spec:
     """The bot to train: what it may know, the size of its networks, and its search.
 
-    `tier`, `worlds` and `width` are explained in shengji_bot/model.py. Search is only
-    used by the finished bot, not in self-play.
+    `tier`, `worlds`, `width` and `depth` are explained in shengji_bot/model.py.
     """
 
     name: str
@@ -43,6 +42,7 @@ class Spec:
     setup_hidden: tuple[int, ...] = (128, 64)
     worlds: int = 0
     width: int = 5
+    depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,14 @@ class Config:
     mirror_share: float = 0.4  # rounds of a member against itself
     snapshots: int = 4  # own past champions kept in the league
     eval_rounds: int = 1_500  # tournament rounds per member and generation
+    # Learning from search. A share of the self-play decisions is searched, and what search
+    # finds for each play it compares becomes a target, far less noisy than one outcome.
+    search_share: float = 0.0
+    search_worlds: int = 16
+    search_width: int = 6
+    search_depth: int = 1
+    search_weight: float = 1.0  # relative to the loss on outcomes
+    share_data: bool = False  # members also learn from each other's decisions
     noise: float = 0.02  # weight mutation, relative to each layer's spread
     formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
     device: str = "auto"
@@ -115,18 +123,22 @@ class Trainer:
     # -- agents --
 
     def models(self, averaged: bool) -> list[Model]:
-        goals = [g.goal for g in self.genes]
-        nets = zip(
-            self.play_net.export(goals, averaged),
-            self.setup_net.export(goals, averaged),
-            strict=True,
-        )
+        nets = zip(self.play_net.export(averaged), self.setup_net.export(averaged), strict=True)
+        s = self.spec
         return [
-            Model(
-                self.spec.name, self.spec.tier, play, setup, goal, self.spec.worlds, self.spec.width
-            )
-            for (play, setup), goal in zip(nets, goals, strict=True)
+            Model(s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth)
+            for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
+
+    def learner(self, model: Model, genes: Genes, slot: int) -> Agent:
+        """A member in self-play: explores, records, and searches some decisions."""
+        cfg = self.cfg
+        if not cfg.search_share:
+            return model.agent(eps=genes.eps, slot=slot, search=False)
+        model = replace(
+            model, worlds=cfg.search_worlds, width=cfg.search_width, depth=cfg.search_depth
+        )
+        return model.agent(eps=genes.eps, slot=slot, often=cfg.search_share)
 
     # -- self-play --
 
@@ -148,21 +160,28 @@ class Trainer:
         seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
+        labels = int(step * 130 * self.cfg.search_share * self.cfg.search_width * 2)
         return [
             pool.submit(
                 run_rounds, agents, games[i : i + step], seats[i : i + step], seed + i,
-                step * 130, step * 40,
+                step * 130, step * 40, labels,
             )
             for i in range(0, rounds, step)
         ]  # fmt: skip
 
     # -- learning --
 
-    def learn(self, net: PopulationNet, parts, decay: float) -> float:
-        """Regress outcomes on a balanced sample of every member's own decisions."""
+    def learn(self, net: PopulationNet, parts, decay: float, labels=()) -> float:
+        """Regress outcomes on a balanced sample of every member's own decisions.
+
+        `labels` are what search found, which every member learns from.
+        """
         x, y, slot = (np.concatenate(p) for p in zip(*parts, strict=True))
         size, batch = self.cfg.population, self.cfg.batch
-        own = [np.flatnonzero(slot == m) for m in range(size)]
+        if self.cfg.share_data:
+            own = [np.arange(len(slot))] * size
+        else:
+            own = [np.flatnonzero(slot == m) for m in range(size)]
         fewest = min(map(len, own))
         if fewest == 0:
             return float("nan")
@@ -170,7 +189,7 @@ class Trainer:
         y = torch.from_numpy(y).to(self.device)
         lr = torch.tensor([float(g.lr * decay) for g in self.genes], dtype=torch.float32)
         lr = lr.to(self.device)
-        steps = max(1, round(len(slot) / size * self.cfg.reuse / batch))
+        steps = max(1, round(sum(map(len, own)) / size * self.cfg.reuse / batch))
         need = steps * batch
         picks = []
         for index in own:
@@ -178,9 +197,26 @@ class Trainer:
             picks.append(np.concatenate([self.rng.permutation(index) for _ in range(laps)])[:need])
         picks = torch.from_numpy(np.stack(picks)).to(self.device)
         total = torch.zeros(size, device=self.device)
+        found = sum(len(p[0]) for p in labels)
+        if found:
+            lx, ly, lw = (
+                torch.from_numpy(np.concatenate(p)).to(self.device)
+                for p in zip(*labels, strict=True)
+            )
+            plain = torch.full((size, batch), 1 / batch, device=self.device)
         for i in range(0, need, batch):
             at = picks[:, i : i + batch]
-            total += net.step(x[at], y[at], lr)
+            if not found:
+                total += net.step(x[at], y[at], lr)
+                continue
+            to = torch.randint(found, (size, batch), device=self.device)
+            weight = lw[to] * (self.cfg.search_weight / lw[to].sum(1, keepdim=True))
+            total += net.step(
+                torch.cat([x[at], lx[to]], 1),
+                torch.cat([y[at], ly[to]], 1),
+                lr,
+                torch.cat([plain, weight], 1),
+            )
         return float(total.mean() / steps)
 
     # -- evolution --
@@ -240,7 +276,7 @@ class Trainer:
             more = played < pulses and (now < 1 or not played)
             if more:
                 learners = [
-                    m.agent(eps=g.eps, slot=i, search=False)
+                    self.learner(m, g, i)
                     for i, (m, g) in enumerate(zip(self.models(False), self.genes, strict=True))
                 ]
                 upcoming = self.self_play(self.cfg.pulse, learners + league, pool)
@@ -249,7 +285,8 @@ class Trainer:
                 if self.stop.generations:
                     now = max(now, (self.generation + played / pulses) / self.stop.generations)
                 decay = 0.1 + 0.45 * (1 + np.cos(np.pi * min(1, now)))
-                losses.append(self.learn(self.play_net, [r[2] for r in results], decay))
+                labels = [r[4] for r in results if r[4]]
+                losses.append(self.learn(self.play_net, [r[2] for r in results], decay, labels))
                 self.learn(self.setup_net, [r[3] for r in results], decay)
             if not more:
                 break

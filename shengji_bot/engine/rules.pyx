@@ -241,7 +241,7 @@ cdef int decompose(Trump* T, int es, int8_t* cnt, Format* f) noexcept nogil:
     S.nodes = 0
     _splits(T, es, tmp, total, 0, &S)
     for i in range(S.nbest):
-        u = S.best[i]
+        u = S.best[S.nbest - 1 - i]  # the reference lists the last split first
         j = i
         while j > 0 and (f.u[j - 1].w * f.u[j - 1].len > u.w * u.len or (
                 f.u[j - 1].w * f.u[j - 1].len == u.w * u.len and f.u[j - 1].c[0] > u.c[0])):

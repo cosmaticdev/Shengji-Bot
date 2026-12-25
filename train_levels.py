@@ -7,7 +7,7 @@ Edit LEVELS to change them. Levels are only recipes: nothing in the package know
 """
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from shengji_bot.model import BUNDLED, load_model
@@ -59,7 +59,7 @@ LEVELS = {
 def train_level(number: int, models: Path, runs: Path, *, fresh=False, **config) -> None:
     level = LEVELS[number]
     train(
-        level.spec,
+        replace(level.spec, title=f"Level {number} {level.title}"),
         Config(**(level.config | config)),
         level.stop,
         models / f"{level.spec.name}.npz",

@@ -9,9 +9,9 @@ import pytest
 import shengji_bot
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent
-from shengji_bot.engine.features import DIMS, DIMS_3
+from shengji_bot.engine.features import DIMS, OLD_DIMS
 from shengji_bot.export import export
-from shengji_bot.model import BUNDLED, Model, add_inputs, available, load_model
+from shengji_bot.model import BUNDLED, Model, add_inputs, added_inputs, available, load_model
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
@@ -43,14 +43,15 @@ def test_level_ladder_is_what_we_promise():
         Config(**level.config)
         if level.spec.name in available():  # level 6 takes hours to train
             bundled = load_model(level.spec.name)
-            for key in ("name", "tier", "worlds", "width", "depth"):
+            assert bundled.name.startswith(f"Level {level.spec.name[-1]} ")
+            for key in ("tier", "worlds", "width", "depth"):
                 assert getattr(bundled, key) == getattr(level.spec, key)
 
 
 def test_models_load_by_name_or_path():
     assert BUNDLED == Path(shengji_bot.__file__).parent / "models"
     assert {f"level{n}" for n in range(1, 6)} <= set(available())
-    assert load_model(BUNDLED / "level1.npz").name == "level1"
+    assert load_model(BUNDLED / "level1.npz").name == load_model("level1").name
     with pytest.raises(FileNotFoundError, match="level1"):
         load_model("level99")
 
@@ -207,7 +208,7 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
         raw = path.read_bytes()
         (size,) = struct.unpack("<Q", raw[:8])
         header, state = json.loads(raw[8 : 8 + size]), {}
-        assert json.loads(header.pop("__metadata__")["name"]) == "level2"
+        assert json.loads(header.pop("__metadata__")["name"]) == model.name
         for key, info in header.items():
             a, b = info["data_offsets"]
             data = np.frombuffer(raw[8 + size + a : 8 + size + b], "<f4").reshape(info["shape"])
@@ -223,14 +224,18 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
     from shengji_bot.engine.net import Net
 
     got = net(torch.from_numpy(x).float() / 100).detach().numpy()
-    np.testing.assert_allclose(got, Net(model.play)(x), rtol=0, atol=0.01 * np.abs(got).max())
+    np.testing.assert_allclose(
+        got, Net(model.networks()["play"])(x), rtol=0, atol=0.01 * np.abs(got).max()
+    )
 
 
 def test_older_weights_keep_their_predictions():
     """Format 3 had fewer inputs; features they did not know make no difference."""
     rng = np.random.default_rng(3)
     state, action, setup = (DIMS[k] for k in ("play_state", "play_action", "setup"))
-    old_state, old_action, old_setup = (DIMS_3[k] for k in ("play_state", "play_action", "setup"))
+    old_state, old_action, old_setup = (
+        OLD_DIMS[3][k] for k in ("play_state", "play_action", "setup")
+    )
     known = {
         "play": [*range(old_state), *range(state, state + old_action)],
         "setup": [*range(old_setup)],
@@ -255,8 +260,38 @@ def test_older_weights_keep_their_predictions():
     assert (grown.params[0][:, :old_setup] == saved["params"][0]).all()
 
 
+def test_model_files_say_what_they_are(tmp_path):
+    """The online game reads the name, the format and the number of weights from the file."""
+    model, path = load_model("level2"), tmp_path / "my-bot.npz"
+    model.name = "  My Bot "
+    model.save(path)
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        weights = {k: z[k] for k in z.files if k != "meta"}
+    assert meta["name"] == "My Bot" and all(w.dtype == np.float16 for w in weights.values())
+    assert meta["params"] == sum(w.size for w in weights.values()) == model.params
+    # It never saw the rules that came with format 5, so older programs can still read it.
+    assert meta["format"] == 4 and meta["dims"] == OLD_DIMS[4] | {"one": DIMS["one"]}
+    assert len(weights["play_w0"]) == OLD_DIMS[4]["play_state"] + OLD_DIMS[4]["play_action"]
+    size = f"{path.stat().st_size:,} bytes"
+    assert all(text in model.summary(path) for text in ("'My Bot'", size, f"{model.params:,}"))
+    same = Model.load(path)
+    assert all((a == b).all() for a, b in zip(same.play[0], model.play[0], strict=True))
+
+    # Once it has learned about them, the file needs the new format.
+    model.play[0][0][added_inputs("play")] = 0.5
+    model.name = ""
+    model.save(path)
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        assert len(z["play_w0"]) == DIMS["play_state"] + DIMS["play_action"]
+    assert (meta["name"], meta["format"], meta["dims"]) == ("Untitled", 5, DIMS)
+    assert Model.load(path).params == meta["params"] == model.params
+
+
 def inputs_of(model):
-    return model.play[0][0].shape[0]
+    """In its file, which may be of the previous format."""
+    return model.networks()["play"][0][0].shape[0]
 
 
 def test_compare_is_fair_and_detects_strength():

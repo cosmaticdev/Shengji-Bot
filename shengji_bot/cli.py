@@ -1,4 +1,4 @@
-"""Command line: shengji train | tournament | play | bench | export."""
+"""Command line: shengji train | compare | tournament | play | bench | export."""
 
 import argparse
 import re
@@ -105,6 +105,53 @@ def entrant(name: str, models) -> Agent:
     return Agent(name) if name in ("random", "rules") else load_model(name, models).agent()
 
 
+def format_name(key: tuple[int, int, int]) -> str:
+    return f"{key[0]}p{key[1]}d{'-ff' if key[2] else ''}"
+
+
+def cmd_compare(args) -> int:
+    agents = []
+    for name in (args.a, args.b):
+        if name in ("random", "rules"):
+            agents.append(Agent(name))
+        else:
+            agents.append(load_model(name, args.models).agent(search=not args.no_search))
+    formats = evaluate.EVERY if args.every_format else dict.fromkeys(args.format, 1.0)
+
+    def progress(v):
+        if sys.stderr.isatty():
+            print(f"\r{v.total.rounds:,} rounds: {v.total}", end=" ", file=sys.stderr, flush=True)
+
+    v = evaluate.settle(
+        *agents, formats=formats, rounds=args.rounds,
+        seconds=args.time, seed=args.seed, early=not args.full, progress=progress,
+    )  # fmt: skip
+    if sys.stderr.isatty():
+        print(file=sys.stderr)
+    t = v.total
+    if len(formats) > 1:
+        print(f"{'':>8}  {args.a} against {args.b}")
+        for key, s in v.formats.items():
+            print(f"{format_name(key):>8}  {s}")
+        print()
+    if v.settled:
+        better, worse = (args.a, args.b) if t.levels > 0 else (args.b, args.a)
+        rate = t.win_rate if t.levels > 0 else 1 - t.win_rate
+        print(f"{better} is better than {worse}.")
+        print(
+            f"It wins {rate:.1%} of rounds and gains {abs(t.levels):.2f} levels per round", end=""
+        )
+    else:
+        print("Too close to call: the difference could still be luck.")
+        print(
+            f"{args.a} wins {t.win_rate:.1%} of rounds and gains {t.levels:+.2f} levels per round",
+            end="",
+        )
+    print(f" (± {evaluate.SURE * t.error:.2f}).")
+    print(f"{t.rounds:,} rounds in {v.seconds:.0f} s; every deal was played twice, sides swapped.")
+    return 0
+
+
 def cmd_tournament(args) -> int:
     names = args.players or ["random", "rules", *available(args.models)]
     agents = [entrant(n, args.models) for n in names]
@@ -115,7 +162,12 @@ def cmd_tournament(args) -> int:
         for i in range(n):
             for j in range(i + 1, n):
                 score = evaluate.compare(
-                    agents[j], agents[i], args.rounds, seed=args.seed, formats=formats, pool=pool
+                    agents[j],
+                    agents[i],
+                    args.rounds,
+                    seed=args.seed,
+                    formats=formats,
+                    pool=pool,
                 )
                 wins[j, i], wins[i, j] = score.win_rate, 1 - score.win_rate
                 print(f"{names[j]:>{w}} vs {names[i]:<{w}} {score}", flush=True)
@@ -204,6 +256,18 @@ def main(argv=None) -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--runs", type=Path, default=Path("runs"), help="checkpoints and history")
     p.add_argument("--fresh", action="store_true", help="ignore existing checkpoints")
+
+    p = command("compare", cmd_compare, "Decide which of two models is better.")
+    p.add_argument("a", help="a model file or name, 'rules' or 'random'")
+    p.add_argument("b")
+    p.add_argument("--rounds", type=positive, default=20_000, help="at most (default 20,000)")
+    p.add_argument("--time", type=parse_time, default=600, help="at most (default 10m)")
+    p.add_argument("--full", action="store_true", help="do not stop as soon as it is clear")
+    p.add_argument("--no-search", action="store_true", help="compare the networks alone: faster")
+    kind = p.add_mutually_exclusive_group()
+    kind.add_argument("--format", type=parse_format, nargs="+", default=[(4, 2, 0)])
+    kind.add_argument("--every-format", action="store_true", help="all players and decks")
+    p.add_argument("--seed", type=int, default=0)
 
     p = command("tournament", cmd_tournament, "Rank bots against each other.")
     p.add_argument("players", nargs="*", help="models, 'rules' or 'random' (default: all)")

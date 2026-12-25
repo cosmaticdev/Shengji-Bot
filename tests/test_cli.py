@@ -1,9 +1,12 @@
+import numpy as np
 import pytest
 
+from shengji_bot import evaluate
 from shengji_bot.cards import name, names, parse
 from shengji_bot.cli import main, parse_format, parse_time
 from shengji_bot.engine.agent import Agent, Player
 from shengji_bot.match import ACE, Match
+from shengji_bot.model import BUNDLED
 from shengji_bot.play import Terminal
 
 
@@ -103,3 +106,28 @@ def test_hints_come_from_the_adviser(capsys):
     game.hint(table)
     best = names(player.rank_plays(table)[0][0])
     assert capsys.readouterr().out.split("value")[0].strip() == best
+
+
+def test_compare_command(capsys, tmp_path):
+    files = [str(BUNDLED / f"level{n}.npz") for n in (1, 3)]
+    assert main(["compare", *files, "--rounds", "4000"]) == 0
+    out = capsys.readouterr().out
+    assert f"{files[1]} is better than {files[0]}" in out and "sides swapped" in out
+    # The same bot on both sides is exactly even, whatever the cards.
+    assert main(["compare", files[0], files[0], "--rounds", "1000", "--every-format"]) == 0
+    out = capsys.readouterr().out
+    assert "Too close to call" in out and "50.0%" in out and "7p3d-ff" in out
+    with pytest.raises(SystemExit, match="missing"):
+        main(["compare", files[0], "missing.npz"])
+
+
+def test_settling_a_comparison():
+    weak, strong = Agent("random"), Agent("rules")
+    quick = evaluate.settle(weak, strong, rounds=100_000)
+    assert quick.settled and quick.total.levels < 0 and quick.total.rounds < 20_000
+    formats = {(4, 2, 0): 1, (5, 2, 1): 1}
+    full = evaluate.settle(strong, weak, formats=formats, rounds=1200, early=False)
+    assert full.total.rounds == 1200 and {s.rounds for s in full.formats.values()} == {600}
+    assert full.total.levels == pytest.approx(np.mean([s.levels for s in full.formats.values()]))
+    timed = evaluate.settle(strong, strong, rounds=10**9, seconds=0.3)
+    assert timed.seconds < 5 and not timed.settled and timed.total.levels == 0

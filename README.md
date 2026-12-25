@@ -226,6 +226,24 @@ shengji tournament level3 level5 --rounds 2000
 shengji bench level4
 ```
 
+To find out which of two models is better, give two files (or names):
+
+```bash
+shengji compare old.npz new.npz
+```
+
+It deals up to 20,000 rounds and plays each deal twice with the sides swapped, so neither
+model gains from better cards. It stops early once the gap is too large to be luck (3.5
+standard errors), and otherwise says that the two are too close to call.
+
+| Option | Meaning |
+|---|---|
+| `--rounds N`, `--time 10m` | give up after this much |
+| `--full` | play all rounds even when the answer is clear, for a more exact gap |
+| `--every-format` | all 24 tables: 4-8 players, 2-4 decks, fixed teams and finding friends |
+| `--format 4p2d 5p3d-ff` | only these tables |
+| `--no-search` | compare the networks alone, which is far faster |
+
 ## Using a bot in your own code
 
 ```python

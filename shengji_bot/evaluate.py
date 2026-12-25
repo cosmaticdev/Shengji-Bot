@@ -2,6 +2,7 @@
 
 import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -12,6 +13,10 @@ from shengji_bot.engine.agent import Agent, run_rounds
 # (players, decks, finding friends): share of rounds.
 STANDARD = {(4, 2, 0): 1.0}
 MIXED = {(4, 2, 0): 0.76, (5, 2, 1): 0.12, (6, 3, 0): 0.12}
+# Everything the engine can deal: 4-8 players, 2-4 decks, fixed teams or finding friends.
+EVERY = {
+    (n, d, ff): 1.0 for n in range(4, 9) for d in (2, 3, 4) for ff in (0, 1) if ff or n % 2 == 0
+}
 
 
 def threads() -> int:
@@ -77,18 +82,86 @@ def side_scores(outcomes, games, first):
     return (mean(u, mine) - mean(u, theirs)) / 2, (mean(w, mine) - mean(w, theirs)) / 2
 
 
-def compare(a: Agent, b: Agent, rounds: int, *, seed: int = 0, formats=None, pool=None) -> Score:
-    """Play every deal twice with sides swapped, which cancels most of the luck."""
-    pairs = max(2, rounds // 2)
-    rng = np.random.default_rng(seed)
-    games = np.repeat(sample_games(rng, pairs, formats), 2, axis=0)
-    first = np.zeros((2 * pairs, 8), bool)
+def duel(a: Agent, b: Agent, deals: np.ndarray, seed: int, pool=None):
+    """Play every deal twice with sides swapped, which cancels most of the luck.
+
+    Returns a's (utility, win) per deal, where 0 is even and a win counts from -1 to 1.
+    """
+    games = np.repeat(deals, 2, axis=0)
+    first = np.zeros((len(games), 8), bool)
     first[0::2, 0::2] = True
     first[1::2, 1::2] = True
-    out, _ = play([a, b], games, ~first, int(rng.integers(2**31)), pool)
-    u, w = side_scores(out, games, first)
-    u = u.reshape(-1, 2).mean(1)
-    return Score(2 * pairs, 0.5 + w.mean() / 2, u.mean(), u.std(ddof=1) / math.sqrt(pairs))
+    out, _ = play([a, b], games, ~first, seed, pool)
+    return [x.reshape(-1, 2).mean(1) for x in side_scores(out, games, first)]
+
+
+def score(u: np.ndarray, w: np.ndarray) -> Score:
+    return Score(2 * len(u), 0.5 + w.mean() / 2, u.mean(), u.std(ddof=1) / math.sqrt(len(u)))
+
+
+def compare(a: Agent, b: Agent, rounds: int, *, seed: int = 0, formats=None, pool=None) -> Score:
+    """How a does against b over a fixed number of rounds."""
+    rng = np.random.default_rng(seed)
+    deals = sample_games(rng, max(2, rounds // 2), formats)
+    return score(*duel(a, b, deals, int(rng.integers(2**31)), pool))
+
+
+# Standard errors that settle a comparison. Looking again after every batch gives chance more
+# opportunities, so this is stricter than the usual 2; it is wrong in well under 1% of cases.
+SURE = 3.5
+
+
+@dataclass
+class Verdict:
+    total: Score
+    formats: dict[tuple, Score]  # the same, by table format
+    seconds: float
+
+    @property
+    def settled(self) -> bool:
+        return self.total.rounds >= 400 and abs(self.total.levels) > SURE * self.total.error
+
+
+def settle(a: Agent, b: Agent, *, formats=None, rounds=20_000, seconds=math.inf, seed=0,
+           early=True, progress=None) -> Verdict:  # fmt: skip
+    """Play until it is clear which agent is better, or a limit is reached.
+
+    Every format gets the same number of deals. With early=False all rounds are played.
+    """
+    kinds = list(formats or STANDARD)
+    rng = np.random.default_rng(seed)
+    start, results = time.monotonic(), {k: [] for k in kinds}
+    size, played = 4, 0  # deals per format in the next batch
+    with ThreadPoolExecutor(threads()) as pool:
+        while True:
+            began = time.monotonic()
+            left = math.ceil((rounds / 2 - played) / len(kinds))
+            size = max(2, min(size, left))
+            deals = np.concatenate([sample_games(rng, size, {k: 1.0}) for k in kinds])
+            # Mixed up, so that every thread gets slow and fast formats alike.
+            order = rng.permutation(len(deals))
+            back = np.argsort(order)
+            u, w = duel(a, b, deals[order], int(rng.integers(2**31)), pool)
+            for i, k in enumerate(kinds):
+                part = back[i * size : (i + 1) * size]
+                results[k].append((u[part], w[part]))
+            played += len(deals)
+            each = {
+                k: [np.concatenate(x) for x in zip(*r, strict=True)] for k, r in results.items()
+            }
+            now = time.monotonic()
+            verdict = Verdict(
+                score(*(np.concatenate(x) for x in zip(*each.values(), strict=True))),
+                {k: score(*x) for k, x in each.items()},
+                now - start,
+            )
+            if progress:
+                progress(verdict)
+            if played * 2 >= rounds or now - start >= seconds or (early and verdict.settled):
+                return verdict
+            # Aim for batches of a few seconds that fit in the time left.
+            pace = (now - began) / size
+            size = max(2, min(4 * size, int(min(5, seconds - (now - start)) / pace)))
 
 
 def elo(wins: np.ndarray) -> np.ndarray:

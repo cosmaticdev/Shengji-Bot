@@ -108,6 +108,9 @@ def test_belief_network_learns_who_holds_what(tmp_path):
     kept = Model.load(tmp_path / "b.npz")
     assert len(kept.belief) == 2 and kept.agent().belief_net is not None
     assert model.agent(search=False).belief_net is None
+    export(kept, tmp_path / "b.pt")
+    shapes = {k: v.shape for k, v in torch.load(tmp_path / "b.pt")["belief"].items()}
+    assert shapes["0.weight"] == (32, 1352) and shapes["2.weight"] == (348, 32)
     # It continues from a checkpoint and passes to a wider child.
     child = replace(spec, name="child", hidden=(24, 16), belief_hidden=(48,))
     train(child, config, Stop(1), tmp_path / "c.npz", runs=tmp_path, start_from="belief")

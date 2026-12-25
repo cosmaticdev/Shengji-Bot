@@ -41,7 +41,7 @@ Seat 2 is your partner, seats 1 and 3 are your opponents. When it is
 your turn to play cards, type `hint` to see what the first bot would do, or pick
 another adviser with `--hints level5`.
 
-## The five levels
+## The levels
 
 | Level | Sees | Counts cards | Networks (play) | Looks ahead |
 |---|---|---|---|---|
@@ -50,6 +50,7 @@ another adviser with `--hints level5`.
 | 3 Regular | + who is out of which suit; own buried cards | no | 192-192-96 | no |
 | 4 Expert | + every card played so far | **yes** | 256-256-128 | no |
 | 5 Master | same as level 4 | **yes** | 256-256-128 | **yes** |
+| 6 Grandmaster (in training) | + who played each card | **yes** | 1024-512-256 | **yes**, smarter |
 
 Levels differ in what they may know, how much they can learn, and how long they train.
 The limits are enforced where positions are encoded
@@ -62,6 +63,21 @@ five best-looking plays it deals the unseen cards at random in 24 ways that fit 
 (hand sizes, exhausted suits, cards shown in bids and failed throws), plays each deal to the
 end, and picks the play with the best average, counting the network's own estimate as four
 more deals.
+
+Level 6 is a long training run that is not bundled yet; `python train_levels.py 6` trains it
+(10 hours). It differs from level 5 in four ways:
+
+- It remembers who played each card, not just which cards are gone.
+- A second network learns to guess who holds each unseen card, so the deals it samples are
+  likely ones rather than merely possible ones.
+- It looks two of its own decisions ahead and then trusts its network, instead of playing
+  every deal to the end. That is both faster and stronger.
+- Its networks are larger and train for about eight times as many rounds as levels 1-5
+  together.
+
+No bot can win every round. The deal decides many of them, and other players' cards are
+hidden. As a yardstick, a cheating version of level 5 that sees all hands and the kitty
+still loses 8% of its rounds against level 5's network.
 
 ### Results
 
@@ -82,7 +98,7 @@ the rule-based bot (within about 5). Most of level 5's edge is the search: its n
 beats level 4 in 51.2% of rounds.
 
 Training all five took about an hour on an Apple M5 (10 cores, 16 GB). On that machine
-`shengji bench` measures 4,600 rounds per second for level 4 and 106,000 for the rule-based
+`shengji bench` measures 9,500 rounds per second for level 4 and 98,000 for the rule-based
 bot.
 
 ## Training your own
@@ -107,11 +123,12 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 | `--total-rounds N` | stop after N self-play rounds |
 | `--population N` | networks per generation (default 6) |
 | `--rounds N` | self-play rounds per generation, in steps of 4,000 (default 150,000) |
-| `--tier N` | what it may know, 1-4 as in the table above (default 4, counts cards) |
+| `--tier N` | what it may know, 1-5; 4 counts cards, 5 also remembers who played them (default 4) |
 | `--hidden 256 256 128` | layer sizes of the network that plays; `--setup-hidden` for the other |
-| `--worlds 24` | finished bot searches this many deals per play; `--width` plays compared |
+| `--worlds 24` | finished bot searches this many deals per play; `--width` plays compared, `--depth` own plays to look ahead |
+| `--belief-hidden 384 256` | add a network that guesses hidden cards for the search |
 | `--against level4 level5` | more opponents to practise against |
-| `--start-from RUN` | begin with the final population of another run of the same shape |
+| `--start-from RUN` | begin with the final population of another run; the new networks may be wider |
 | `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares |
 | `--device cpu` | default: CUDA or Apple GPU if there is one |
 | `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
@@ -122,7 +139,7 @@ and `history.jsonl`, which records fitness, evolved settings and strength agains
 rule-based bot. Stop with Ctrl-C and run the same command to continue. Limits count the whole
 run, so raising one trains a finished bot further.
 
-The five levels are only recipes for this trainer. They live in
+The levels are only recipes for this trainer. They live in
 [train_levels.py](train_levels.py), which retrains them all or just the ones you name:
 
 ```bash
@@ -142,10 +159,11 @@ shengji export level4 level4.pt
 ```
 
 It holds two plain networks, `play` for cards and `setup` for bidding, burying and naming
-friends. Each is a stack of linear layers with ReLU between them, and the keys load straight
+friends, plus `belief` for guessing hidden cards if the bot has one. Each is a stack of linear layers with ReLU between them, and the keys load straight
 into `torch.nn.Sequential`. The input is the byte features from
-[features.pyx](shengji_bot/engine/features.pyx) divided by 100 and the output is the value of
-one action. Search is code, not weights, so a level 5 file plays at full strength only with
+[features.pyx](shengji_bot/engine/features.pyx) divided by 100. The first two
+return the expected (win, levels, points) after one action, which the bot weighs by the `goal`
+in the metadata. Search is code, not weights, so a level 5 file plays at full strength only with
 this engine.
 
 ### How it works
@@ -224,13 +242,13 @@ shengji_bot/
   engine/game.pyx       a round from the first draw to the score
   engine/moves.pyx      candidate plays
   engine/features.pyx   what each level may see, as network inputs
-  engine/net.pyx        network inference
+  engine/net.pyx        network inference (half precision on ARM)
   engine/agent.pyx      decisions, look-ahead search, threaded self-play
   train/                learner, evolution and training loop (PyTorch)
   model.py, export.py   trained models and other weight formats
   evaluate.py           duplicate-deal matches and Elo
   match.py, play.py     whole matches and the terminal game
-train_levels.py         recipes for the five levels; edit this to change them
+train_levels.py         recipes for the levels; edit this to change them
 tools/oracle/           runs the original Rust rules for comparison
 ```
 

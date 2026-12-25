@@ -62,6 +62,15 @@ def test_export_matches_training_network():
         np.testing.assert_allclose(got, want[m].detach().numpy(), atol=1e-5)
 
 
+def test_exported_weights_do_not_follow_training():
+    net = PopulationNet(1, 12, (8,), torch.device("cpu"))
+    kept = net.export([(1, 0, 0)], averaged=True)[0]
+    before = [w.copy() for w, _ in kept]
+    for _ in range(5):
+        net.step(torch.full((1, 4, 12), 100, dtype=torch.uint8), torch.ones(1, 4, 3), torch.ones(1))
+    assert all((w == b).all() for (w, _), b in zip(kept, before, strict=True))
+
+
 def test_selection_replaces_the_weakest():
     rng = np.random.default_rng(0)
     fitness = [0.5, -0.4, 0.1, 0.4, -0.5, 0.0]

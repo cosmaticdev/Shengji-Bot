@@ -84,7 +84,9 @@ class PopulationNet:
 
     def export(self, goals, averaged: bool):
         """Per member, [(weights, biases)] with the heads combined by its goal."""
-        source = [t.detach().cpu().numpy() for t in (self.average if averaged else self.params)]
+        weights = self.average if averaged else self.params
+        # Copied, because on the CPU numpy() would share memory with the live weights.
+        source = [t.detach().cpu().numpy().copy() for t in weights]
         out = []
         for m, goal in enumerate(goals):
             layers = [(source[i][m], source[i + 1][m, 0]) for i in range(0, len(source), 2)]

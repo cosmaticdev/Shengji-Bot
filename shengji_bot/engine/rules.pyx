@@ -692,8 +692,15 @@ cdef class Rules:
         for i, c in enumerate(cards):
             if not 0 <= c < NCARD:
                 raise ValueError(f"bad card {c}")
+            if cards.count(c) > MAXD:
+                raise ValueError("more copies of a card than decks")
             p.c[i] = c
         return 0
+
+    cdef int _card(self, int card) except -1:
+        if not 0 <= card < NCARD:
+            raise ValueError(f"bad card {card}")
+        return card
 
     cdef int _hand(self, cards, uint8_t* hand) except -1:
         memset(hand, 0, NCARD)
@@ -706,10 +713,10 @@ cdef class Rules:
         return 0
 
     def effective_suit(self, int card):
-        return self.T.es[card]
+        return self.T.es[self._card(card)]
 
     def strength(self, int card):
-        return self.T.pos[card]
+        return self.T.pos[self._card(card)]
 
     def units(self, cards):
         """[(copies, [cards])] for a one-suit lead, or None if suits are mixed."""
@@ -743,6 +750,8 @@ cdef class Rules:
         cdef Format f, win, out
         cdef Play p
         cdef int best = 0
+        if not plays:
+            raise ValueError("no plays")
         self._play(plays[0], &p)
         if not format_from_play(&self.T, &p, &f):
             raise ValueError("lead spans several suits")

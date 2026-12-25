@@ -423,6 +423,7 @@ def state_features(Table table, int seat, int tier):
     cdef Context C
     out = np.zeros(PLAY_STATE, np.uint8)
     cdef uint8_t[::1] x = out
+    table._seat(seat)
     if table.phase != "play":
         raise ValueError("not in the play phase")
     encode_state(&table.R, seat, tier, &C, &x[0])

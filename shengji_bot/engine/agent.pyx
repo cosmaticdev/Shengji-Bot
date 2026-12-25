@@ -43,6 +43,7 @@ from shengji_bot.engine.game cimport (
     HOUSE,
     MAXB,
     PLAY,
+    STEAL,
     Bid,
     House,
     Rng,
@@ -53,6 +54,7 @@ from shengji_bot.engine.game cimport (
     apply_call,
     apply_play,
     bid_options,
+    bid_rank,
     call_ok,
     read_house,
     rnd,
@@ -72,7 +74,9 @@ from shengji_bot.engine.net cimport (
     net_input,
     real,
 )
+from shengji_bot.engine.game cimport MAXDECK
 from shengji_bot.engine.rules cimport (
+    MAXD,
     MAXN,
     NCARD,
     NES,
@@ -81,13 +85,13 @@ from shengji_bot.engine.rules cimport (
     Cache,
     Format,
     Play,
+    beatable,
     beats,
     cache_free,
     cache_new,
     card_points,
     format_from_play,
     suit_counts,
-    unit_beatable,
 )
 
 cdef double DEAL_SHARE = 0.05    # of decisions are kept for training the belief network
@@ -97,7 +101,7 @@ cdef enum:
     RANDOM = 1
     RULES = 2
     PLAY_DIM = PLAY_STATE + PLAY_ACTION
-    MAXO = 64           # options in one bidding, burying or calling decision
+    MAXO = 14 * MAXD    # options in one bidding, burying or calling decision
     DEALT = 255
 
 
@@ -122,7 +126,7 @@ ctypedef struct Scratch:
     Cache* cache
     Moves M
     Context C
-    float q[MAXC]
+    float q[MAXO]
     real base[MAXH]
     real acc[BATCH][MAXH]
     uint8_t state[PLAY_STATE]
@@ -168,9 +172,10 @@ cdef void outcome(Round* R, int seat, float* out) noexcept nogil:
     learn from and would drown out everything else.
     """
     cdef float side = 1 if R.team[seat] == 1 else -1
-    cdef float half = 40 * R.d
+    cdef float half = R.S.need
+    cdef int levels = -5 if R.fallen else R.delta  # falling back to two costs the most
     out[0] = side if R.defended else -side
-    out[1] = side * max(-5, min(5, R.delta)) / 3.0
+    out[1] = side * max(-5, min(5, levels)) / 3.0
     out[2] = side * max(-1.0, min(1.0, (half - R.att) / half))
 
 
@@ -182,7 +187,6 @@ cdef inline float _value(CAgent* A, float* o) noexcept nogil:
 
 cdef float _rule_play(Round* R, int seat, Context* C, Play* p) noexcept nogil:
     cdef Format f, out
-    cdef int8_t cnt[18]
     cdef int i, c, pts = 0, trumps = 0, high = 0, big = 1, friend
     cdef float split = 0
     cdef bint safe = True, win
@@ -195,21 +199,16 @@ cdef float _rule_play(Round* R, int seat, Context* C, Play* p) noexcept nogil:
             split += 4
     if R.played == 0:
         format_from_play(&R.T, p, &f)
-        suit_counts(&R.T, C.unseen, f.suit, cnt)
         for i in range(f.nu):
             big = max(big, f.u[i].w * f.u[i].len)
-            if unit_beatable(&R.T, f.suit, cnt, &f.u[i]):
-                safe = False
+        safe = beatable(&R.T, C.unseen, &f) < 0
         if safe:
             return 40 + 6 * p.n + pts - 8 * (trumps > 0)
         return 5 * big - 1.5 * pts - 0.3 * high - 3 * (trumps > 0) - split
     friend = R.team[seat] >= 0 and R.team[R.winner] == R.team[seat]
     win = beats(&R.T, &R.lead, &R.win, p, &out)
     if win and not friend:
-        suit_counts(&R.T, C.unseen, out.suit, cnt)
-        for i in range(out.nu):
-            if unit_beatable(&R.T, out.suit, cnt, &out.u[i]):
-                safe = False
+        safe = beatable(&R.T, C.unseen, &out) < 0
         if safe or R.played == R.n - 1:
             return 10 + R.tpts + pts - 0.2 * high - 2 * trumps
         return 3 + 0.5 * R.tpts - pts - 0.2 * high - 2 * trumps
@@ -219,12 +218,12 @@ cdef float _rule_play(Round* R, int seat, Context* C, Play* p) noexcept nogil:
 
 
 cdef float _rule_bid(Round* R, int seat, Bid* b) noexcept nogil:
-    cdef int c, trumps = 0, s
+    cdef int c, trumps = 0, s, rank = bid_rank(R, seat)
     if b.count == 0:
         return 0
     s = -1 if b.card >= SMALL_JOKER else b.card // 13
     for c in range(NCARD):
-        if c >= SMALL_JOKER or c % 13 == R.rank or c // 13 == s:
+        if c >= SMALL_JOKER or c % 13 == rank or c // 13 == s:
             trumps += R.hand[seat][c]
     if s < 0:
         return trumps - 0.3 * R.hn[seat]
@@ -236,8 +235,8 @@ cdef float _rule_bury(Round* R, int c) noexcept nogil:
     cdef int es = R.T.es[c]
     if es == TRUMP:
         return -100 - R.T.pos[c]
-    return (-R.T.pos[c] - 2 * card_points(c) - 5 * (R.hand[R.landlord][c] > 1)
-            - 1.5 * suit_counts(&R.T, R.hand[R.landlord], es, cnt))
+    return (-R.T.pos[c] - 2 * card_points(c) - 5 * (R.hand[R.burier][c] > 1)
+            - 1.5 * suit_counts(&R.T, R.hand[R.burier], es, cnt))
 
 
 cdef float _rule_call(Round* R, int c, int skip) noexcept nogil:
@@ -360,11 +359,14 @@ cdef int _pick_setup(Scratch* S, int n, CAgent* A, Rng* g, Tape* tape,
 
 cdef void choose_bid(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, Bid* out) noexcept nogil:
     cdef Bid opts[MAXB + 1]
-    cdef int i, n
+    cdef int i, n, loose
     opts[0].seat = R.turn
     opts[0].card = 0
     opts[0].count = 0
+    loose = R.loose
+    R.loose = False  # never repeat a bid, or two bots could go on forever
     n = 1 + bid_options(R, R.turn, &opts[1])
+    R.loose = loose
     for i in range(n):
         if A.kind == NET:
             encode_bid(R, R.turn, &opts[i], S.setup[i])
@@ -377,56 +379,61 @@ cdef int choose_bury(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape) noexce
     cdef int c, n = 0
     cdef uint8_t opts[NCARD]
     for c in range(NCARD):
-        if R.hand[R.landlord][c]:
+        if R.hand[R.burier][c]:
             opts[n] = c
             if A.kind == NET:
                 encode_bury(R, c, S.setup[n])
             else:
                 S.q[n] = _rule_bury(R, c)
             n += 1
-    return opts[_pick_setup(S, n, A, g, tape, R.landlord)]
+    return opts[_pick_setup(S, n, A, g, tape, R.burier)]
 
 
 cdef void choose_call(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, int* card,
                       int* skip) noexcept nogil:
     """Friends are named by the two highest ranks allowed, and by trumps where allowed."""
-    cdef int s, c, k, r, n = 0, found = 0, before
+    cdef int s, c, k, r, most, n = 0, found = 0, before
     cdef uint8_t cards[16]
     cdef uint8_t oc[MAXO]
     cdef uint8_t ok[MAXO]
     cdef int listed = 0
-    for r in range(12, -1, -1):
-        if found == 2:
-            break
-        if r == R.rank:
-            continue
-        before = listed
-        for s in range(4):
-            for k in range(R.d):
-                if call_ok(R, s * 13 + r, k):
-                    cards[listed] = s * 13 + r
+    for most in range(2):
+        for r in range(12, -1, -1):
+            if found == 2:
+                break
+            if r == R.rank:
+                continue
+            before = listed
+            for s in range(4):
+                c = s * 13 + r
+                # Not copies that nobody can play, unless there is nothing else to name.
+                for k in range(R.d if most else R.copies[c]):
+                    if call_ok(R, c, k):
+                        cards[listed] = c
+                        listed += 1
+                        break
+            found += listed > before
+        if R.H.friend_cards == 1 and not most:
+            for s in range(4):
+                if R.rank < 13:
+                    cards[listed] = s * 13 + R.rank
                     listed += 1
-                    break
-        found += listed > before
-    if R.H.friend_cards == 1:
-        for s in range(4):
-            if R.rank < 13:
-                cards[listed] = s * 13 + R.rank
-                listed += 1
-        cards[listed] = SMALL_JOKER
-        cards[listed + 1] = SMALL_JOKER + 1
-        listed += 2
-    for s in range(listed):
-        c = cards[s]
-        for k in range(R.d):
-            if call_ok(R, c, k):
-                oc[n] = c
-                ok[n] = k
-                if A.kind == NET:
-                    encode_call(R, c, k, S.setup[n])
-                else:
-                    S.q[n] = _rule_call(R, c, k)
-                n += 1
+            cards[listed] = SMALL_JOKER
+            cards[listed + 1] = SMALL_JOKER + 1
+            listed += 2
+        for s in range(listed):
+            c = cards[s]
+            for k in range(R.d if most else R.copies[c]):
+                if call_ok(R, c, k):
+                    oc[n] = c
+                    ok[n] = k
+                    if A.kind == NET:
+                        encode_call(R, c, k, S.setup[n])
+                    else:
+                        S.q[n] = _rule_call(R, c, k)
+                    n += 1
+        if n:
+            break
     k = _pick_setup(S, n, A, g, tape, R.landlord)
     card[0] = oc[k]
     skip[0] = ok[k]
@@ -459,7 +466,7 @@ cdef void _guess_holders(Scratch* S, Round* R, CAgent* A) noexcept nogil:
         for s in range(R.n):
             if s != me:
                 total += R.hn[s] * S.odds[s][c]
-        if me != R.landlord:
+        if me != R.burier:
             total += R.ksize * S.odds[R.n][c]
         for s in range(R.n + 1):
             S.odds[s][c] /= total
@@ -475,8 +482,8 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
     buried it. Seat R.n stands for the kitty.
     """
     cdef uint8_t left[NCARD]
-    cdef uint8_t cards[256]
-    cdef uint8_t tight[256]
+    cdef uint8_t cards[MAXDECK]
+    cdef uint8_t tight[MAXDECK]
     cdef int cap[MAXN + 1]
     cdef double w[MAXN + 1]
     cdef double total, roll
@@ -490,19 +497,34 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
             memset(W.hand[s], 0, NCARD)
             cap[s] = R.hn[s]
     cap[me] = 0
-    if me != R.landlord:
+    if me != R.burier:
         memset(W.kitty, 0, NCARD)
         cap[R.n] = R.ksize
         holders += 1
     for s in range(R.n):
         if s == me:
             continue
-        # Assumes that the landlord did not bury a card shown in a bid; those are all trumps.
+        # Assumes that nobody buried a card shown in a bid; nearly all are trumps.
         for c in range(NCARD):
             k = min(R.known[s][c], min(left[c], cap[s]))
             W.hand[s][c] += k
             left[c] -= k
             cap[s] -= k
+    if me != R.burier:
+        # Cards turned up from the kitty are still there or with whoever took it.
+        s = R.burier
+        for c in range(NCARD):
+            if R.turned[c]:
+                for i in range(min(left[c], R.turned[c] - R.by[s][c])):
+                    if cap[s] and (cap[R.n] == 0 or R.T.es[c] == TRUMP or rnd_below(g, 2)):
+                        W.hand[s][c] += 1
+                        cap[s] -= 1
+                    elif cap[R.n]:
+                        W.kitty[c] += 1
+                        cap[R.n] -= 1
+                    else:
+                        break
+                    left[c] -= 1
     for c in range(NCARD):
         k = 0
         for s in range(holders):
@@ -522,7 +544,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
         tight[j] = t
     # The kitty first. Dealt like another hand it would soak up trumps late in the
     # round, but landlords rarely bury trumps and avoid burying points.
-    if me != R.landlord:
+    if me != R.burier:
         for i in range(n):
             if strict and tight[i] == 1:  # nobody else can hold this card
                 if cap[R.n] == 0:
@@ -550,7 +572,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
             cap[R.n] -= 1
             tight[j] = DEALT
     # Then the hands, cards with the fewest possible holders first.
-    for k in range(MAXN + 2):
+    for k in range(R.n + 2):
         for i in range(n):
             if tight[i] != k:
                 continue
@@ -678,7 +700,7 @@ cdef void play_round(Scratch* S, Scratch* S2, Round* R, CAgent** who, Rng* deal,
         if R.phase == PLAY:
             card = choose_play(S, S2, R, who[R.turn], g, plays, deals)
             apply_play(R, &S.M.p[card])
-        elif R.phase == DRAW:
+        elif R.phase == DRAW or R.phase == STEAL:
             choose_bid(S, R, who[R.turn], g, setups, &b)
             apply_bid(R, &b, deal)
         elif R.phase == BURY:
@@ -739,6 +761,7 @@ cdef class Agent:
         self.c.depth = depth
 
 
+SEATS = MAXN
 # Optionally followed by the house rules, as in HouseRules.row().
 GAME_FIELDS = ("players", "decks", "finding_friends", "rank", "landlord", "seed")
 
@@ -747,7 +770,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
                int64_t seed, int play_cap=0, int setup_cap=0, int deal_cap=0):
     """Play one round per row of `games` (columns GAME_FIELDS; landlord -1 = open bid).
 
-    seats[g, s] is the index of the agent in seat s. Releases the GIL, so call it from
+    seats[g, s] is the index of the agent in seat s, with SEATS columns. Releases the GIL, so call it from
     several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups, deals).
     plays and setups are (features, outcomes, slots) of recorded decisions. deals holds some of
     the positions, each followed by the answer a belief network should give. All three are
@@ -760,6 +783,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef Scratch* S2
     cdef Round* R
     cdef House* H
+    cdef int8_t ranks[MAXN]
     cdef Rng deal, g
     cdef Tape tp, ts, td
     cdef Tape* ptp = NULL
@@ -770,7 +794,8 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         raise ValueError("bad shapes")
     for i in range(n_games):
         p, d, ff, r, l = (games[i, j] for j in range(5))
-        if not (4 <= p <= 8 and 2 <= d <= 4 and 0 <= r <= 13 and -1 <= l < p and (ff or p % 2 == 0)):
+        if not (4 <= p <= MAXN and 1 <= d <= min(p, MAXD) and 0 <= r <= 13 and -1 <= l < p
+                and (ff or p % 2 == 0)):
             raise ValueError(f"bad game {[games[i, j] for j in range(6)]}")
         for s in range(p):
             if not 0 <= seats[i, s] < n:
@@ -827,11 +852,12 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
             pool[i] = (<Agent?>agents[i]).c
         if games.shape[1] > 6:
             for i, row in enumerate(np.asarray(games[:, 6:]).tolist()):
-                read_house(&H[i], row, games[i, 0], games[i, 1], games[i, 2])
+                read_house(&H[i], row, games[i, 0], games[i, 1], games[i, 2], (games[i, 3],))
         with nogil:
             for i in range(n_games):
                 deal.s = games[i, 5]
-                round_init(R, &H[i], games[i, 0], games[i, 1], games[i, 2], games[i, 3],
+                memset(ranks, games[i, 3], MAXN)
+                round_init(R, &H[i], games[i, 0], games[i, 1], games[i, 2], ranks,
                            games[i, 4], &deal)
                 for s in range(R.n):
                     who[s] = &pool[seats[i, s]]
@@ -906,9 +932,14 @@ cdef class Player:
                  for i in range(self.S.M.n)]
         return sorted((p for p in plays if p[1] > -1e8), key=lambda p: -p[1])
 
-    def act(self, Table table):
-        """Take one action for the seat to act and describe it as (phase, details)."""
+    def choose(self, Table table):
+        """What the agent would do for the seat to act, as (phase, details), without doing it.
+
+        Works on tables made by Table.from_view too. The details are (card, count) or None for
+        a bid or pass, the cards to bury, [(card, nth)] naming friends, or the cards to play.
+        """
         cdef Round* R = &table.R
+        cdef Round W
         cdef CAgent* A = &self.agent.c
         cdef Bid b
         cdef int k, card, skip
@@ -916,16 +947,33 @@ cdef class Player:
         if R.phase == PLAY:
             with nogil:
                 k = choose_play(self.S, self.S2, R, A, &self.g, NULL, NULL)
-            cards = [self.S.M.p[k].c[i] for i in range(self.S.M.p[k].n)]
-            return phase, table.play(cards)
-        if R.phase == DRAW:
+            return phase, sorted(self.S.M.p[k].c[i] for i in range(self.S.M.p[k].n))
+        if R.phase == DRAW or R.phase == STEAL:
             choose_bid(self.S, R, A, &self.g, NULL, &b)
-            if b.count == 0:
-                table.pass_bid()
-                return phase, None
-            table.bid(b.card, b.count)
-            return phase, (b.card, b.count)
+            return phase, (b.card, b.count) if b.count else None
+        out = []
+        W = R[0]
         if R.phase == BURY:
+            for _ in range(R.ksize - R.buried):
+                card = choose_bury(self.S, &W, A, &self.g, NULL)
+                apply_bury(&W, card)
+                out.append(card)
+            return phase, out
+        if R.phase == CALL:
+            while W.phase == CALL:
+                choose_call(self.S, &W, A, &self.g, NULL, &card, &skip)
+                apply_call(&W, card, skip)
+                out.append((card, skip))
+            return phase, out
+        raise ValueError("the round is over")
+
+    def act(self, Table table):
+        """Take one action for the seat to act and describe it as (phase, details)."""
+        cdef Round* R = &table.R
+        cdef CAgent* A = &self.agent.c
+        cdef int card, skip
+        phase = table.phase
+        if R.phase == BURY:  # card by card
             card = choose_bury(self.S, R, A, &self.g, NULL)
             table.bury([card])
             return phase, card
@@ -933,4 +981,11 @@ cdef class Player:
             choose_call(self.S, R, A, &self.g, NULL, &card, &skip)
             table.call(card, skip)
             return phase, (card, skip)
-        raise ValueError("the round is over")
+        _, did = self.choose(table)
+        if R.phase == PLAY:
+            return phase, table.play(did)
+        if did is None:
+            table.pass_bid()
+        else:
+            table.bid(*did)
+        return phase, did

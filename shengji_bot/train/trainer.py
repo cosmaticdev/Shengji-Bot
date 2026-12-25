@@ -20,10 +20,10 @@ import numpy as np
 import torch
 
 from shengji_bot import evaluate
-from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.engine.agent import SEATS, Agent, run_rounds
 from shengji_bot.engine.features import DIMS
 from shengji_bot.house import HouseRules
-from shengji_bot.model import Model
+from shengji_bot.model import UNTITLED, Model
 from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
 
@@ -45,6 +45,7 @@ class Spec:
     width: int = 5
     depth: int = 0
     belief_hidden: tuple[int, ...] = ()  # a network that guesses hidden cards for search
+    title: str = UNTITLED  # shown to people; `name` is for files
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ class Trainer:
         belief = self.belief.export(averaged)[0] if self.belief and averaged else []
         return [
             Model(
-                s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
+                s.title, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
             )
             for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
@@ -150,7 +151,7 @@ class Trainer:
         outside = roll > 1 - self.cfg.league_share
         them = np.where(outside, size + self.rng.integers(0, opponents, n), them)
         swap = self.rng.random(n) < 0.5
-        odd = np.arange(8) % 2 == 1
+        odd = np.arange(SEATS) % 2 == 1
         return np.where(odd ^ swap[:, None], them[:, None], me[:, None]).astype(np.int32)
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
@@ -220,7 +221,7 @@ class Trainer:
         # Meet every other agent equally often.
         b = (a + 1 + (np.arange(pairs) // size) % (len(agents) - 1)) % len(agents)
         games = np.repeat(games, 2, axis=0)
-        first = np.zeros((2 * pairs, 8), bool)
+        first = np.zeros((2 * pairs, SEATS), bool)
         first[0::2, 0::2] = first[1::2, 1::2] = True
         seats = np.where(first, np.repeat(a, 2)[:, None], np.repeat(b, 2)[:, None])
         out, _ = evaluate.play(agents, games, seats, int(self.rng.integers(2**62)), pool)
@@ -452,5 +453,5 @@ def train(
         log(f"{spec.name}: starting from the population of {start_from}")
     model = trainer.run()
     model.save(out)
-    log(f"saved {out}")
+    log(model.summary(out))
     return model

@@ -3,7 +3,7 @@ import random
 import numpy as np
 import pytest
 
-from shengji_bot.engine.agent import Agent, Player, run_rounds
+from shengji_bot.engine.agent import SEATS, Agent, Player, run_rounds
 from shengji_bot.engine.features import BELIEF_DIMS, DIMS, play_features, state_features
 from shengji_bot.engine.game import Table
 from shengji_bot.engine.moves import candidates
@@ -34,7 +34,7 @@ def games(n, players=4, decks=2, ff=0, landlord=0):
 
 
 def seats(n, a=0, b=1):
-    return np.tile(np.array([a, b] * 4, np.int32), (n, 1))
+    return np.tile(np.array([a, b] * (SEATS // 2), np.int32), (n, 1))
 
 
 def midgame(rng, seed, tricks=6, **kw):
@@ -245,10 +245,12 @@ def test_beliefs_steer_the_sampled_deals():
     assert moved > 5
 
 
-@pytest.mark.parametrize("config", [(5, 2, 1), (6, 3, 0), (6, 3, 1), (7, 3, 1), (8, 4, 1)])
+@pytest.mark.parametrize(
+    "config", [(4, 1, 0), (5, 2, 1), (6, 3, 0), (7, 3, 1), (8, 4, 1), (13, 6, 1), (16, 16, 1)]
+)
 def test_agents_play_every_format(config):
     agents = [net_agent(), Agent("rules"), Agent("random")]
-    mixed = np.tile(np.array([0, 1, 2, 0, 1, 2, 0, 1], np.int32), (20, 1))
+    mixed = np.tile(np.arange(SEATS, dtype=np.int32) % 3, (20, 1))
     out, points, *_ = run_rounds(agents, games(20, *config, landlord=-1), mixed, 1)
     assert (np.abs(out) <= 1).all() and (points >= 0).all()
 

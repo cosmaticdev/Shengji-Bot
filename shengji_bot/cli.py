@@ -10,10 +10,10 @@ from pathlib import Path
 import numpy as np
 
 from shengji_bot import evaluate
-from shengji_bot.engine.agent import Agent, run_rounds
-from shengji_bot.engine.game import check_house
-from shengji_bot.house import HouseRules
-from shengji_bot.model import BUNDLED, available, load_model
+from shengji_bot.engine.agent import SEATS, Agent, run_rounds
+from shengji_bot.engine.game import MAX_DECKS, MAX_PLAYERS, check_house
+from shengji_bot.house import HouseRules, ranks_in
+from shengji_bot.model import BUNDLED, UNTITLED, available, load_model
 
 
 def parse_format(text: str) -> tuple[int, int, int]:
@@ -26,8 +26,11 @@ def parse_format(text: str) -> tuple[int, int, int]:
         raise argparse.ArgumentTypeError(
             f"write formats like 4p2d or 5p2d-ff, not {text}"
         ) from None
-    if mode not in ("", "ff") or not 4 <= key[0] <= 8 or not 2 <= key[1] <= 4:
-        raise argparse.ArgumentTypeError("4-8 players, 2-4 decks, optionally -ff")
+    fits = 4 <= key[0] <= MAX_PLAYERS and 1 <= key[1] <= min(key[0], MAX_DECKS)
+    if mode not in ("", "ff") or not fits:
+        raise argparse.ArgumentTypeError(
+            f"4-{MAX_PLAYERS} players, from 1 deck to one per player, optionally -ff"
+        )
     if key[0] % 2 and not key[2]:
         raise argparse.ArgumentTypeError("an odd number of players needs -ff")
     return key
@@ -75,6 +78,7 @@ def cmd_train(args) -> int:
         args.width,
         args.depth,
         tuple(args.belief_hidden),
+        args.title,
     )
     config = Config(
         population=args.population, rounds=args.rounds, device=args.device, seed=args.seed
@@ -104,11 +108,14 @@ def cmd_train(args) -> int:
 def cmd_export(args) -> int:
     from shengji_bot.export import export
 
+    model = load_model(args.model, args.models)
+    if args.title is not None:
+        model.name = args.title
     try:
-        export(load_model(args.model, args.models), args.out)
+        export(model, args.out)
     except (ValueError, ImportError) as error:
         sys.exit(str(error))
-    print(f"wrote {args.out}")
+    print(model.summary(args.out))
     return 0
 
 
@@ -119,11 +126,14 @@ def entrant(name: str, models) -> Agent:
 HOUSE_HELP = "page, site or mixed; or changes to them such as site,friends=2,power"
 
 
+TITLE_HELP = f"display name, which the online game shows (default: {UNTITLED})"
+
+
 def check_tables(house, formats) -> None:
     """Exit with a message if the house rules do not fit one of the tables."""
     for key in formats if house != "mixed" else ():
         try:
-            check_house(house, *key)
+            check_house(house, *key, (ranks_in(house, key[1]).start,))
         except ValueError as error:
             sys.exit(f"--house does not fit {format_name(key)}: {error}; see --format")
 
@@ -236,7 +246,7 @@ def cmd_play(args) -> int:
 def cmd_bench(args) -> int:
     agent = entrant(args.player, args.models)
     rng = np.random.default_rng(0)
-    seats = np.zeros((args.rounds, 8), np.int32)
+    seats = np.zeros((args.rounds, SEATS), np.int32)
     games = evaluate.sample_games(rng, args.rounds)
     start = time.perf_counter()
     run_rounds([agent], games, seats, 0)
@@ -244,7 +254,7 @@ def cmd_bench(args) -> int:
     workers = evaluate.threads()
     games = evaluate.sample_games(rng, args.rounds * workers)
     start = time.perf_counter()
-    evaluate.play([agent], games, np.zeros((len(games), 8), np.int32), 0)
+    evaluate.play([agent], games, np.zeros((len(games), SEATS), np.int32), 0)
     every = len(games) / (time.perf_counter() - start)
     print(f"{args.player}: {one:,.0f} rounds/s on one thread, {every:,.0f} on {workers}")
     return 0
@@ -267,6 +277,7 @@ def main(argv=None) -> int:
 
     p = command("train", cmd_train, "Train a bot by population-based self-play and keep it.")
     p.add_argument("name", help="saved as <models>/<name>.npz")
+    p.add_argument("--title", default=UNTITLED, help=TITLE_HELP)
     stop = p.add_argument_group("when to stop (at least one; whichever comes first)")
     stop.add_argument("--generations", type=positive)
     stop.add_argument("--time", type=parse_time, help="training time, e.g. 45m or 1h30m")
@@ -302,7 +313,7 @@ def main(argv=None) -> int:
     p.add_argument("--no-search", action="store_true", help="compare the networks alone: faster")
     kind = p.add_mutually_exclusive_group()
     kind.add_argument("--format", type=parse_format, nargs="+", default=[(4, 2, 0)])
-    kind.add_argument("--every-format", action="store_true", help="all players and decks")
+    kind.add_argument("--every-format", action="store_true", help="4-8 players, 1-4 decks")
     p.add_argument("--house", type=parse_house, default="page", help=HOUSE_HELP)
     p.add_argument("--seed", type=int, default=0)
 
@@ -327,6 +338,7 @@ def main(argv=None) -> int:
     p = command("export", cmd_export, "Write a model's weights for other tools.")
     p.add_argument("model")
     p.add_argument("out", type=Path, help="a .safetensors, .pt or .npz file")
+    p.add_argument("--title", help=TITLE_HELP.replace(UNTITLED, "keep the current one"))
 
     args = parser.parse_args(argv)
     try:

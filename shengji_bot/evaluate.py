@@ -8,20 +8,28 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from shengji_bot.engine.agent import Agent, run_rounds
-from shengji_bot.house import COLUMNS, PAGE, SITE, HouseRules, random_rules
+from shengji_bot.engine.agent import SEATS, Agent, run_rounds
+from shengji_bot.house import COLUMNS, PAGE, SITE, HouseRules, random_rules, ranks_in
 
 # (players, decks, finding friends): share of rounds.
 STANDARD = {(4, 2, 0): 1.0}
-# Everything the engine can deal: 4-8 players, 2-4 decks, fixed teams or finding friends.
+# 4-8 players with 1-4 decks, fixed teams or finding friends.
 EVERY = {
-    (n, d, ff): 1.0 for n in range(4, 9) for d in (2, 3, 4) for ff in (0, 1) if ff or n % 2 == 0
-}
+    (n, d, ff): 1.0
+    for n in range(4, 9) for d in (1, 2, 3, 4) for ff in (0, 1) if ff or n % 2 == 0
+}  # fmt: skip
+# The engine deals up to 16 players and as many decks as players. These stand for the rest.
+LARGE = {
+    (n, d, ff): 1.0
+    for n, d in ((5, 5), (6, 6), (8, 8), (9, 4), (10, 5), (12, 6), (13, 6), (16, 8), (16, 16))
+    for ff in (0, 1) if ff or n % 2 == 0
+}  # fmt: skip
 # For training: all of them, the common game most, and usual numbers of decks more than others.
+# Large ones are rare, as they take many times longer to play.
 MIXED = {
     (n, d, ff): 12.0 if (n, d, ff) == (4, 2, 0) else 2.0 if d == n // 2 else 1.0
     for n, d, ff in EVERY
-}
+} | dict.fromkeys(LARGE, 0.1)
 
 
 def threads() -> int:
@@ -50,12 +58,15 @@ def sample_games(
         games[:, 6:] = house.row()
         if house != PAGE:
             games[:, 3] = rng.integers(0, 14, n)
+        for d in set(games[:, 1].tolist()) if house.lowest else ():
+            allowed, at = ranks_in(house, d), games[:, 1] == d
+            games[at, 3] = rng.integers(allowed.start, allowed.stop, int(at.sum()))
         return games
     kind = rng.choice(3, n, p=(0.5, 0.25, 0.25))
     games[:, 6:] = np.array([PAGE.row(), SITE.row(), SITE.row()])[kind]
     some = kind == 2
-    games[some, 6:] = random_rules(rng, games[some, 0], games[some, 1])
     games[kind > 0, 3] = rng.integers(0, 14, int((kind > 0).sum()))
+    games[some, 6:] = random_rules(rng, games[some, 0], games[some, 1], games[some, 3])
     return games
 
 
@@ -97,7 +108,7 @@ class Score:
 
 def side_scores(outcomes, games, first):
     """Per-round (utility, win) of the seats marked `first` relative to the others."""
-    seated = np.arange(8) < games[:, :1]
+    seated = np.arange(SEATS) < games[:, :1]
     mine, theirs = first & seated, ~first & seated
     mean = lambda x, m: (x * m).sum(1) / m.sum(1)  # noqa: E731
     u, w = utility(outcomes), outcomes[..., 0]
@@ -110,7 +121,7 @@ def duel(a: Agent, b: Agent, deals: np.ndarray, seed: int, pool=None):
     Returns a's (utility, win) per deal, where 0 is even and a win counts from -1 to 1.
     """
     games = np.repeat(deals, 2, axis=0)
-    first = np.zeros((len(games), 8), bool)
+    first = np.zeros((len(games), SEATS), bool)
     first[0::2, 0::2] = True
     first[1::2, 1::2] = True
     out, _ = play([a, b], games, ~first, seed, pool)

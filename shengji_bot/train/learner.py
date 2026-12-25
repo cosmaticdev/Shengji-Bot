@@ -11,7 +11,7 @@ from functools import lru_cache
 import torch
 
 from shengji_bot.engine.features import BELIEF_DIMS, DIMS
-from shengji_bot.model import add_inputs
+from shengji_bot.model import add_inputs, added_inputs
 
 HEADS = 3
 SCALE = 1024.0  # keeps half-precision gradients clear of underflow
@@ -85,6 +85,9 @@ class PopulationNet:
             # Inputs are sparse, so the first layer can start larger; start the output near 0.
             scale = 0.1 if i == 0 else (2 / a) ** 0.5 if i < len(sizes) - 2 else 0.01
             w = torch.randn(members, a, b, generator=generator) * scale
+            if i == 0 and a == added_inputs(kind).size:
+                # They stay zero unless rules that need them come up, see Model.save.
+                w[:, torch.from_numpy(added_inputs(kind))] = 0
             self.params += [w.to(device), torch.zeros(members, 1, b, device=device)]
         self.moment1 = [torch.zeros_like(p) for p in self.params]
         self.moment2 = [torch.zeros_like(p) for p in self.params]
@@ -144,7 +147,8 @@ class PopulationNet:
                 for p, a in zip(self.params, self.average, strict=True):
                     shape = p.shape[1:]
                     jitter = torch.randn(shape, generator=generator).to(self.device)
-                    jitter *= noise * p[source].std(correction=0)
+                    # Not where no weight has been learnt yet.
+                    jitter *= noise * p[source].std(correction=0) * (p[source] != 0)
                     p[target] += jitter
                     a[target] += jitter
 

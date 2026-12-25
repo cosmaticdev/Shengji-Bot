@@ -77,17 +77,18 @@ def test_mutation_stays_in_range():
 
 
 def test_train_save_load_and_resume(tmp_path):
-    lines = []
-    path = train_level(
-        TINY, tiny_config(), tmp_path / "runs", tmp_path / "models", log=lines.append
-    )
-    model = load_level(4, tmp_path / "models")
+    runs, models = tmp_path / "runs", tmp_path / "models"
+    path = train_level(TINY, tiny_config(), runs, models)
+    model = load_level(4, models)
     assert model.tier == 4 and model.info["generations"] == 2 and path.exists()
-    history = (tmp_path / "runs/level4/history.jsonl").read_text().splitlines()
-    assert [json.loads(h)["generation"] for h in history] == [1, 2]
-    again = Trainer(TINY, tiny_config(), tmp_path / "runs/level4")
+    history = runs / "level4/history.jsonl"
+    generations = [json.loads(h)["generation"] for h in history.read_text().splitlines()]
+    assert generations == [1, 2]
+    again = Trainer(TINY, tiny_config(), runs / "level4")
     assert again.resume() and again.generation == 2 and again.rounds == 1200
-    # A saved model plays like the one in memory (weights are stored in half precision).
+    # Starting over replaces the history instead of adding to it.
+    train_level(TINY, tiny_config(), runs, models, resume=False)
+    assert len(history.read_text().splitlines()) == 2
     model.save(tmp_path / "copy.npz")
     assert Model.load(tmp_path / "copy.npz").goal == model.goal
 

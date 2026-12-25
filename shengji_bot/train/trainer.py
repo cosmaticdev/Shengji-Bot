@@ -12,6 +12,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -45,8 +46,11 @@ class Config:
     threads: int = 0  # 0: one per CPU core
 
 
+say = partial(print, flush=True)
+
+
 class Trainer:
-    def __init__(self, level: Level, config: Config, run_dir: Path, league=(), log=print):
+    def __init__(self, level: Level, config: Config, run_dir: Path, league=(), log=say):
         self.level, self.cfg, self.log = level, config, log
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -166,6 +170,8 @@ class Trainer:
 
     def run(self) -> Model:
         workers = self.cfg.threads or evaluate.threads()
+        if self.generation == 0:
+            (self.run_dir / "history.jsonl").unlink(missing_ok=True)
         with ThreadPoolExecutor(workers) as pool:
             while self.generation < self.level.generations:
                 self.one_generation(pool)
@@ -286,7 +292,7 @@ class Trainer:
 
 
 def train_level(
-    level: Level, config: Config, runs: Path, models: Path | None = None, *, resume=True, log=print
+    level: Level, config: Config, runs: Path, models: Path | None = None, *, resume=True, log=say
 ) -> Path:
     """Train one level against the levels below it and save the champion."""
     league = []

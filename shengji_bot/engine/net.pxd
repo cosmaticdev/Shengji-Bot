@@ -21,8 +21,8 @@ cdef enum:
     HEADS = 3
 
 
-# Fully connected ReLU network. w[l] is (inputs, outputs), row major. Its
-# HEADS outputs are the expected (win, levels, points) after an action.
+# Fully connected ReLU network. w[l] is (inputs, outputs), row major. The HEADS outputs of
+# a value network are the expected (win, levels, points) after an action.
 ctypedef struct CNet:
     int nl
     int size[MAXL + 1]

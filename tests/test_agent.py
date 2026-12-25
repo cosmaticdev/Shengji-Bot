@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from shengji_bot.engine.agent import Agent, Player, run_rounds
-from shengji_bot.engine.features import DIMS, play_features, state_features
+from shengji_bot.engine.features import BELIEF_DIMS, DIMS, play_features, state_features
 from shengji_bot.engine.game import Table
 from shengji_bot.engine.moves import candidates
 from shengji_bot.engine.net import Net
@@ -12,9 +12,9 @@ from shengji_bot.engine.net import Net
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
 
-def random_net(inputs, hidden=(32, 16), seed=0):
+def random_net(inputs, hidden=(32, 16), seed=0, outputs=3):
     rng = np.random.default_rng(seed)
-    sizes = [inputs, *hidden, 3]
+    sizes = [inputs, *hidden, outputs]
     return Net(
         [
             (rng.normal(0, 0.3, (a, b)).astype(np.float32), rng.normal(0, 0.1, b))
@@ -118,7 +118,8 @@ def test_features_reveal_nothing_hidden(tier):
 @pytest.mark.parametrize("depth", [0, 2])
 def test_search_reads_nothing_hidden(depth):
     rng = random.Random(9)
-    agent = net_agent(worlds=4, width=6, depth=depth, tier=5)
+    belief = belief_net(1) if depth else None
+    agent = net_agent(worlds=4, width=6, depth=depth, tier=5, belief=belief)
     for seed in range(12):
         table = midgame(rng, seed, tricks=3 + seed % 6)
         if table.phase != "play":
@@ -190,8 +191,8 @@ def test_run_rounds_is_reproducible_and_zero_sum():
 
 def test_recorded_decisions():
     agents = [net_agent(slot=3), Agent("rules")]
-    out, _, plays, setups, labels = run_rounds(agents, games(30), seats(30), 1, 20000, 20000)
-    assert labels is None
+    out, _, plays, setups, deals = run_rounds(agents, games(30), seats(30), 1, 20000, 20000)
+    assert deals is None
     x, y, slot = plays
     assert x.shape[1] == PLAY_DIM and len(x) == len(y) == len(slot) > 300
     assert (slot == 3).all() and (np.abs(y) <= 1).all()
@@ -201,15 +202,42 @@ def test_recorded_decisions():
     assert len(run_rounds(agents, games(30), seats(30), 1, 100, 10)[2][0]) == 100
 
 
-def test_labels_estimate_what_happens():
-    """Search labels average close to the outcomes of the rounds they were taken from."""
-    agents = [net_agent(slot=0, worlds=6, width=4, depth=1, often=0.2), Agent("rules")]
-    *_, labels = run_rounds(agents, games(60), seats(60), 2, 9000, 0, 9000)
-    x, y, deals = labels
-    assert x.shape == (len(y), PLAY_DIM) and y.shape[1] == 3 and len(y) > 500
-    assert deals.min() >= 1 and deals.max() > 6  # the close plays got more deals
-    again = agents[0].play_net(x)
-    assert np.corrcoef(again[:, 0], y[:, 0])[0, 1] > 0.2
+def belief_net(favourite=None):
+    """A belief network that knows nothing, or is sure one holder has every other card."""
+    slots, holders = BELIEF_DIMS
+    bias = np.zeros((slots, holders), np.float32)
+    if favourite is not None:
+        bias[::2, favourite] = 6
+    first = np.zeros((DIMS["play_state"], 4), np.float32), np.zeros(4, np.float32)
+    return Net([first, (np.zeros((4, slots * holders), np.float32), bias.ravel())])
+
+
+def test_recorded_deals_are_the_real_ones():
+    agents = [net_agent(slot=0, tier=5), Agent("rules")]
+    *_, deals = run_rounds(agents, games(60), seats(60), 1, 0, 0, 400)
+    state, holders = np.split(deals, [DIMS["play_state"]], axis=1)
+    assert 50 < len(deals) < 400
+    # At most the 8 kitty cards, and nobody in the two seats that do not exist.
+    holders = holders.reshape(-1, *BELIEF_DIMS).sum(1)
+    assert set(holders[:, -1]) <= {0, 8} and (holders[:, 3:5] == 0).all()
+    assert (holders[:, :3].sum(1) > 0).all() and holders[:, :3].max() <= 25
+
+
+def test_beliefs_steer_the_sampled_deals():
+    rng, moved = random.Random(3), 0
+    for seed in range(30):
+        table = midgame(rng, seed, tricks=4)
+        if table.phase != "play" or table.turn == table.landlord:
+            continue
+        kitty_points = []
+        for favourite in (None, 5):  # the last holder is the kitty
+            player = Player(net_agent(tier=5, belief=belief_net(favourite)), 1)
+            hands, kitty = player.sample_deal(table)
+            table.with_hidden(hands, kitty)  # still a real rearrangement
+            assert hands[table.turn] == table.hand(table.turn)
+            kitty_points.append(kitty)
+        moved += kitty_points[0] != kitty_points[1]
+    assert moved > 5
 
 
 @pytest.mark.parametrize("config", [(5, 2, 1), (6, 3, 0), (6, 3, 1), (7, 3, 1), (8, 4, 1)])
@@ -234,6 +262,10 @@ def test_bad_agents_are_rejected():
         net_agent(tier=3, worlds=8)
     with pytest.raises(ValueError):
         Agent("net")
+    with pytest.raises(ValueError, match="belief"):
+        net_agent(belief=random_net(10))
+    with pytest.raises(ValueError, match="outputs"):
+        Agent("net", random_net(PLAY_DIM, (4,), outputs=2), random_net(DIMS["setup"]))
     with pytest.raises(ValueError):
         Agent("rules", goal=(1.0,))
     with pytest.raises(ValueError):

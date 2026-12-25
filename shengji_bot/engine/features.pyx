@@ -325,6 +325,22 @@ cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexc
             x[19] = _flag(safe)
 
 
+cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil:
+    """Where the unseen cards really are: copies by slot and holder.
+
+    The answer that a belief network is trained to guess, never an input. Shown cards are
+    left out, as are players beyond the ones tier 5 remembers.
+    """
+    cdef int c, k, s
+    memset(x, 0, BELIEF)
+    for c in range(NCARD):
+        for k in range(1, min(R.n, MEMORY + 1)):
+            s = (seat + k) % R.n
+            x[V.slot[c] * HOLDERS + k - 1] = R.hand[s][c] - R.known[s][c]
+        if seat != R.landlord:
+            x[V.slot[c] * HOLDERS + MEMORY] = R.kitty[c]
+
+
 # ----------------------------------------------------------- bidding, kitty, friends
 
 cdef void _encode_setup(Round* R, int seat, Trump* T, View* V, uint8_t* x) noexcept nogil:
@@ -430,6 +446,7 @@ cdef void encode_call(Round* R, int card, int skip, uint8_t* x) noexcept nogil:
 # ------------------------------------------------------------------ Python interface
 
 DIMS = {"play_state": PLAY_STATE, "play_action": PLAY_ACTION, "setup": SETUP_DIM, "one": ONE}
+BELIEF_DIMS = (SLOTS, HOLDERS)
 
 
 def state_features(Table table, int seat, int tier):

@@ -1,7 +1,7 @@
 """Trained models: weights plus what is needed to play with them."""
 
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +12,7 @@ from shengji_bot.engine.net import Net
 
 BUNDLED = Path(__file__).parent / "models"
 FORMAT = 3  # bump when the file layout or the meaning of the features changes
-NETS = ("play", "setup")
+NETS = ("play", "setup", "belief")
 
 
 @dataclass
@@ -22,7 +22,8 @@ class Model:
     The networks predict how the round ends (win, levels, points), and `goal` says how much
     the bot cares about each. `worlds` is how many sampled deals it plays out before each
     decision (0: none), `width` how many plays it compares that way, and `depth` how many of
-    its own choices it looks ahead (0: to the end of the round).
+    its own choices it looks ahead (0: to the end of the round). `belief` is an optional
+    network that makes the sampled deals realistic by guessing who holds what.
     """
 
     name: str
@@ -34,6 +35,7 @@ class Model:
     width: int = 5
     depth: int = 0
     info: dict | None = None  # how it was trained
+    belief: list = field(default_factory=list)
 
     def agent(self, *, eps: float = 0.0, slot: int = -1, search: bool = True, **kw) -> Agent:
         return Agent(
@@ -46,15 +48,15 @@ class Model:
             worlds=self.worlds if search else 0,
             width=self.width,
             depth=self.depth,
+            belief=Net(self.belief) if search and self.worlds and self.belief else None,
             slot=slot,
             **kw,
         )
 
     def meta(self) -> dict:
         """Everything but the weights, ready for JSON."""
-        meta = asdict(replace(self, play=[], setup=[]))
-        del meta["play"], meta["setup"]
-        return meta | {"format": FORMAT, "dims": DIMS}
+        meta = asdict(replace(self, **{net: [] for net in NETS}))
+        return {k: v for k, v in meta.items() if k not in NETS} | {"format": FORMAT, "dims": DIMS}
 
     def tensors(self, dtype) -> dict[str, np.ndarray]:
         """The weights by name: play_w0, play_b0, play_w1, ..."""

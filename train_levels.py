@@ -1,34 +1,58 @@
-"""Train the five bundled difficulty levels with the general trainer.
+"""Train the bundled difficulty levels with the general trainer.
 
-    python train_levels.py          all five, in order
+    python train_levels.py          all of them, in order (level 6 takes hours)
     python train_levels.py 4 5      only these
 
 Edit LEVELS to change them. Levels are only recipes: nothing in the package knows them.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from shengji_bot.model import BUNDLED, load_model
 from shengji_bot.train.trainer import Config, Spec, Stop, train
+
+HOUR = 3600
 
 
 @dataclass(frozen=True)
 class Level:
     title: str
     spec: Spec
-    generations: int
-    rounds: int  # self-play rounds per generation
+    stop: Stop
+    config: dict = field(default_factory=dict)  # changes to the trainer's defaults
     parent: int | None = None  # start from this level's final population
 
 
 LEVELS = {
-    1: Level("Novice", Spec("level1", 1, (32,), (32,)), 2, 10_000),
-    2: Level("Casual", Spec("level2", 2, (64, 64), (64, 32)), 4, 30_000),
-    3: Level("Regular", Spec("level3", 3, (192, 192, 96), (128, 64)), 10, 80_000),
-    4: Level("Expert", Spec("level4", 4, (256, 256, 128), (128, 64)), 30, 150_000),
-    5: Level("Master", Spec("level5", 4, (256, 256, 128), (128, 64), worlds=24), 20, 150_000, 4),
+    1: Level("Novice", Spec("level1", 1, (32,), (32,)), Stop(2), dict(rounds=10_000)),
+    2: Level("Casual", Spec("level2", 2, (64, 64), (64, 32)), Stop(4), dict(rounds=30_000)),
+    3: Level(
+        "Regular", Spec("level3", 3, (192, 192, 96), (128, 64)), Stop(10), dict(rounds=80_000)
+    ),
+    4: Level("Expert", Spec("level4", 4, (256, 256, 128), (128, 64)), Stop(30)),
+    5: Level(
+        "Master", Spec("level5", 4, (256, 256, 128), (128, 64), worlds=24), Stop(20), parent=4
+    ),
+    # Larger networks that remember who played what and guess who holds what, a shorter but
+    # smarter look-ahead, and a long run in which the members share their experience.
+    6: Level(
+        "Grandmaster",
+        Spec(
+            "level6",
+            tier=5,
+            hidden=(1024, 512, 256),
+            setup_hidden=(256, 128),
+            worlds=100,
+            width=8,
+            depth=2,
+            belief_hidden=(512, 256),
+        ),
+        Stop(seconds=10 * HOUR),
+        dict(population=3, rounds=400_000, batch=4096, reuse=1.0, share_data=True),
+        parent=5,
+    ),
 }
 
 
@@ -36,8 +60,8 @@ def train_level(number: int, models: Path, runs: Path, *, fresh=False, **config)
     level = LEVELS[number]
     train(
         level.spec,
-        Config(rounds=level.rounds, **config),
-        Stop(generations=level.generations),
+        Config(**(level.config | config)),
+        level.stop,
         models / f"{level.spec.name}.npz",
         runs=runs,
         # Practise against the two levels below as well.

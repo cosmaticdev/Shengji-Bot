@@ -23,7 +23,7 @@ from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
 from shengji_bot.engine.features import DIMS
 from shengji_bot.model import Model
-from shengji_bot.train.learner import PopulationNet, pick_device
+from shengji_bot.train.learner import BeliefNet, PopulationNet, pick_device
 from shengji_bot.train.population import Genes, select
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
@@ -43,6 +43,7 @@ class Spec:
     worlds: int = 0
     width: int = 5
     depth: int = 0
+    belief_hidden: tuple[int, ...] = ()  # a network that guesses hidden cards for search
 
 
 @dataclass(frozen=True)
@@ -79,14 +80,8 @@ class Config:
     mirror_share: float = 0.4  # rounds of a member against itself
     snapshots: int = 4  # own past champions kept in the league
     eval_rounds: int = 1_500  # tournament rounds per member and generation
-    # Learning from search. A share of the self-play decisions is searched, and what search
-    # finds for each play it compares becomes a target, far less noisy than one outcome.
-    search_share: float = 0.0
-    search_worlds: int = 16
-    search_width: int = 6
-    search_depth: int = 1
-    search_weight: float = 1.0  # relative to the loss on outcomes
     share_data: bool = False  # members also learn from each other's decisions
+    belief_lr: float = 1e-3
     noise: float = 0.02  # weight mutation, relative to each layer's spread
     formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
     device: str = "auto"
@@ -112,6 +107,9 @@ class Trainer:
         members = config.population
         self.play_net = PopulationNet(members, PLAY_DIM, spec.hidden, self.device)
         self.setup_net = PopulationNet(members, DIMS["setup"], spec.setup_hidden, self.device)
+        self.belief = None
+        if spec.belief_hidden:
+            self.belief = BeliefNet(1, DIMS["play_state"], spec.belief_hidden, self.device)
         self.genes = [Genes.random(self.rng) for _ in range(members)]
         self.fixed = [Agent("rules"), *league]  # opponents that never change
         self.snapshots: list[Model] = []
@@ -125,20 +123,13 @@ class Trainer:
     def models(self, averaged: bool) -> list[Model]:
         nets = zip(self.play_net.export(averaged), self.setup_net.export(averaged), strict=True)
         s = self.spec
+        belief = self.belief.export(averaged)[0] if self.belief and averaged else []
         return [
-            Model(s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth)
+            Model(
+                s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
+            )
             for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
-
-    def learner(self, model: Model, genes: Genes, slot: int) -> Agent:
-        """A member in self-play: explores, records, and searches some decisions."""
-        cfg = self.cfg
-        if not cfg.search_share:
-            return model.agent(eps=genes.eps, slot=slot, search=False)
-        model = replace(
-            model, worlds=cfg.search_worlds, width=cfg.search_width, depth=cfg.search_depth
-        )
-        return model.agent(eps=genes.eps, slot=slot, often=cfg.search_share)
 
     # -- self-play --
 
@@ -160,22 +151,19 @@ class Trainer:
         seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
-        labels = int(step * 130 * self.cfg.search_share * self.cfg.search_width * 2)
+        deals = 8 * step if self.belief else 0
         return [
             pool.submit(
                 run_rounds, agents, games[i : i + step], seats[i : i + step], seed + i,
-                step * 130, step * 40, labels,
+                step * 130, step * 40, deals,
             )
             for i in range(0, rounds, step)
         ]  # fmt: skip
 
     # -- learning --
 
-    def learn(self, net: PopulationNet, parts, decay: float, labels=()) -> float:
-        """Regress outcomes on a balanced sample of every member's own decisions.
-
-        `labels` are what search found, which every member learns from.
-        """
+    def learn(self, net: PopulationNet, parts, decay: float) -> float:
+        """Regress outcomes on a balanced sample of every member's own decisions."""
         x, y, slot = (np.concatenate(p) for p in zip(*parts, strict=True))
         size, batch = self.cfg.population, self.cfg.batch
         if self.cfg.share_data:
@@ -197,27 +185,19 @@ class Trainer:
             picks.append(np.concatenate([self.rng.permutation(index) for _ in range(laps)])[:need])
         picks = torch.from_numpy(np.stack(picks)).to(self.device)
         total = torch.zeros(size, device=self.device)
-        found = sum(len(p[0]) for p in labels)
-        if found:
-            lx, ly, lw = (
-                torch.from_numpy(np.concatenate(p)).to(self.device)
-                for p in zip(*labels, strict=True)
-            )
-            plain = torch.full((size, batch), 1 / batch, device=self.device)
         for i in range(0, need, batch):
             at = picks[:, i : i + batch]
-            if not found:
-                total += net.step(x[at], y[at], lr)
-                continue
-            to = torch.randint(found, (size, batch), device=self.device)
-            weight = lw[to] * (self.cfg.search_weight / lw[to].sum(1, keepdim=True))
-            total += net.step(
-                torch.cat([x[at], lx[to]], 1),
-                torch.cat([y[at], ly[to]], 1),
-                lr,
-                torch.cat([plain, weight], 1),
-            )
+            total += net.step(x[at], y[at], lr)
         return float(total.mean() / steps)
+
+    def learn_belief(self, deals: list[np.ndarray], decay: float) -> float:
+        """Show the belief network where the unseen cards really were."""
+        rows = torch.from_numpy(np.concatenate(deals)).to(self.device)
+        batches = rows[torch.randperm(len(rows), device=self.device)].split(self.cfg.batch)
+        lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32, device=self.device)
+        x, y = DIMS["play_state"], slice(DIMS["play_state"], None)
+        losses = [self.belief.step(b[None, :, :x], b[None, :, y], lr) for b in batches]
+        return float(torch.stack(losses).mean())
 
     # -- evolution --
 
@@ -266,17 +246,17 @@ class Trainer:
         return self.stop.progress(self.generation, self.seconds + seconds, self.rounds + rounds)
 
     def one_generation(self, pool) -> None:
-        start, size, before = time.time(), self.cfg.population, self.progress()
+        start, size, before = time.monotonic(), self.cfg.population, self.progress()
         league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
         pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
-        losses, waiting, played = [], None, 0
+        losses, guesses, waiting, played = [], [], None, 0
         while True:
             # Play the next pulse with current weights while learning from the last one.
-            now = self.progress(played * self.cfg.pulse, time.time() - start)
+            now = self.progress(played * self.cfg.pulse, time.monotonic() - start)
             more = played < pulses and (now < 1 or not played)
             if more:
                 learners = [
-                    self.learner(m, g, i)
+                    m.agent(eps=g.eps, slot=i, search=False)
                     for i, (m, g) in enumerate(zip(self.models(False), self.genes, strict=True))
                 ]
                 upcoming = self.self_play(self.cfg.pulse, learners + league, pool)
@@ -285,9 +265,10 @@ class Trainer:
                 if self.stop.generations:
                     now = max(now, (self.generation + played / pulses) / self.stop.generations)
                 decay = 0.1 + 0.45 * (1 + np.cos(np.pi * min(1, now)))
-                labels = [r[4] for r in results if r[4]]
-                losses.append(self.learn(self.play_net, [r[2] for r in results], decay, labels))
+                losses.append(self.learn(self.play_net, [r[2] for r in results], decay))
                 self.learn(self.setup_net, [r[3] for r in results], decay)
+                if self.belief:
+                    guesses.append(self.learn_belief([r[4] for r in results], decay))
             if not more:
                 break
             waiting = upcoming
@@ -304,7 +285,7 @@ class Trainer:
         )
         champion_genes = self.genes[best].dump()
         self.generation += 1
-        seconds = time.time() - start
+        seconds = time.monotonic() - start
         self.seconds += seconds
         models[best].info = self.info(best)
         models[best].save(self.run_dir / "latest.npz")
@@ -318,6 +299,7 @@ class Trainer:
             "generation": self.generation,
             "rounds": self.rounds,
             "loss": round(losses[-1], 4),
+            "belief": round(guesses[-1], 4) if guesses else None,  # nats per unseen card
             "fitness": [round(float(f), 3) for f in self.fitness],
             "error": round(error, 3),
             "best": best,
@@ -370,6 +352,7 @@ class Trainer:
             "seconds": self.seconds,
             "play": self.play_net.state(),
             "setup": self.setup_net.state(),
+            "belief": self.belief.state() if self.belief else None,
             "genes": [g.dump() for g in self.genes],
             "rng": self.rng.bit_generator.state,
             "snapshots": len(self.snapshots),
@@ -380,28 +363,42 @@ class Trainer:
         torch.save(state, part)
         part.replace(self.run_dir / "state.pt")
 
-    def _load_population(self, path: Path) -> dict:
+    def _load_population(self, path: Path, grow: bool = False) -> dict:
         state = torch.load(path, map_location="cpu", weights_only=True)
-        if len(state["genes"]) != self.cfg.population:
+        size, saved = self.cfg.population, state["spec"]
+        if len(state["genes"]) != size and not grow:
             raise CheckpointError(
-                f"{path} holds a population of {len(state['genes'])}, not {self.cfg.population}:"
+                f"{path} holds a population of {len(state['genes'])}, not {size}:"
                 " pass a matching --population, or start over with --fresh"
             )
-        for key in ("tier", "hidden", "setup_hidden"):
-            mine, saved = getattr(self.spec, key), state["spec"][key]
-            if mine != saved:
-                raise CheckpointError(f"{path} has {key} {saved}, not {mine}")
-        self.play_net.load(state["play"])
-        self.setup_net.load(state["setup"])
-        self.genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
+        fits = self.spec.tier >= saved["tier"] if grow else self.spec.tier == saved["tier"]
+        for key in ("hidden", "setup_hidden", "belief_hidden"):
+            mine, old = getattr(self.spec, key), saved[key]
+            if grow and key == "belief_hidden" and not old:
+                continue
+            fits &= (
+                len(mine) == len(old) and all(m >= o for m, o in zip(mine, old, strict=True))
+                if grow
+                else tuple(mine) == tuple(old)
+            )
+        if not fits:
+            shape = f"tier {saved['tier']}, layers {saved['hidden']}, {saved['setup_hidden']}"
+            advice = "a new run may only be larger" if grow else "use another name, or --fresh"
+            raise CheckpointError(f"{path} has {shape}; {advice}")
+        self.play_net.load(state["play"], grow)
+        self.setup_net.load(state["setup"], grow)
+        if self.belief and state.get("belief"):
+            self.belief.load(state["belief"], grow)
+        genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
+        self.genes = [replace(genes[i % len(genes)]) for i in range(size)]
         return state
 
     def inherit(self, parent_dir: Path) -> None:
-        """Start from another run's final population."""
+        """Start from another run's final population, whose networks may be narrower."""
         path = Path(parent_dir) / "state.pt"
         if not path.exists():
             raise CheckpointError(f"no run to start from at {path}")
-        self._load_population(path)
+        self._load_population(path, grow=True)
 
     def resume(self) -> bool:
         path = self.run_dir / "state.pt"
@@ -432,7 +429,7 @@ def train(
     """Train until `stop`, keep the champion in `out`, and return it.
 
     A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
-    can start from the final population of another one of the same shape.
+    can start from the final population of another one with networks no wider.
     """
     opponents = [m.agent(search=False) for m in league]
     trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, log)

@@ -10,6 +10,8 @@ cdef enum:
     PLAY_STATE = 1352
     PLAY_ACTION = 204
     SETUP_DIM = 433
+    HOLDERS = MEMORY + 1        # the next players, then the kitty
+    BELIEF = SLOTS * HOLDERS
 
 
 # Suits as one player sees them: trump first, then plain suits longest first.
@@ -28,6 +30,7 @@ ctypedef struct Context:
 
 cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noexcept nogil
 cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexcept nogil
+cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil
 cdef void encode_bid(Round* R, int seat, Bid* b, uint8_t* x) noexcept nogil
 cdef void encode_bury(Round* R, int card, uint8_t* x) noexcept nogil
 cdef void encode_call(Round* R, int card, int skip, uint8_t* x) noexcept nogil

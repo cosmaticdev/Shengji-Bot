@@ -87,7 +87,7 @@ cdef void net_finish(CNet* net, real* acc, float* out) noexcept nogil:
             k += src[i] > 0
         add_rows(dst, rows, v, k, h)
         src = dst
-    for i in range(HEADS):
+    for i in range(net.size[net.nl]):
         out[i] = src[i]
 
 
@@ -121,8 +121,6 @@ cdef class Net:
                     self.c.w[l][i * w.shape[1] + j] = w[i, j]
             for j in range(w.shape[1]):
                 self.c.b[l][j] = b[j]
-        if self.c.size[self.c.nl] != HEADS:
-            raise ValueError(f"the network must have {HEADS} outputs")
 
     def __dealloc__(self):
         cdef int l
@@ -134,13 +132,17 @@ cdef class Net:
     def inputs(self):
         return self.c.size[0]
 
+    @property
+    def outputs(self):
+        return self.c.size[self.c.nl]
+
     def __call__(self, const uint8_t[:, ::1] x):
-        """Outputs for a batch of encoded inputs, shaped (batch, 3)."""
+        """Outputs for a batch of encoded inputs, shaped (batch, outputs)."""
         cdef real acc[MAXH]
         cdef int i
         if x.shape[1] != self.c.size[0]:
             raise ValueError("wrong input width")
-        out = np.zeros((x.shape[0], HEADS), np.float32)
+        out = np.zeros((x.shape[0], self.outputs), np.float32)
         cdef float[:, ::1] o = out
         for i in range(x.shape[0]):
             net_begin(&self.c, acc)

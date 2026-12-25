@@ -55,8 +55,17 @@ def cmd_train(args) -> int:
         sys.exit("a name has letters, digits, - and _, and is not 'random' or 'rules'")
     if args.worlds and args.tier < 4:
         sys.exit("search (--worlds) deals out unseen cards, which takes --tier 4")
+    if args.belief_hidden and not args.worlds:
+        sys.exit("--belief-hidden only helps search: give --worlds as well")
     spec = Spec(
-        args.name, args.tier, tuple(args.hidden), tuple(args.setup_hidden), args.worlds, args.width
+        args.name,
+        args.tier,
+        tuple(args.hidden),
+        tuple(args.setup_hidden),
+        args.worlds,
+        args.width,
+        args.depth,
+        tuple(args.belief_hidden),
     )
     config = Config(
         population=args.population, rounds=args.rounds, device=args.device, seed=args.seed
@@ -176,11 +185,15 @@ def main(argv=None) -> int:
     stop.add_argument("--time", type=parse_time, help="training time, e.g. 45m or 1h30m")
     stop.add_argument("--total-rounds", type=positive, help="self-play rounds")
     bot = p.add_argument_group("the bot")
-    bot.add_argument("--tier", type=int, choices=(1, 2, 3, 4), default=4, help="4 counts cards")
+    bot.add_argument("--tier", type=int, choices=(1, 2, 3, 4, 5), default=4, help="4 counts cards")
     bot.add_argument("--hidden", type=positive, nargs="+", default=(256, 256, 128))
     bot.add_argument("--setup-hidden", type=positive, nargs="+", default=(128, 64))
     bot.add_argument("--worlds", type=int, default=0, help="deals to search per play, e.g. 24")
     bot.add_argument("--width", type=positive, default=5, help="plays to compare by search")
+    bot.add_argument("--depth", type=int, default=0,
+                     help="own plays to look ahead by search (default 0: to the end)")  # fmt: skip
+    bot.add_argument("--belief-hidden", type=positive, nargs="+", default=(),
+                     help="add a network that guesses hidden cards for search")  # fmt: skip
     p.add_argument("--population", type=positive, default=6)
     p.add_argument("--rounds", type=positive, default=150_000,
                    help="per generation, in steps of 4,000")  # fmt: skip

@@ -15,7 +15,7 @@ from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
-from shengji_bot.train.learner import PopulationNet  # noqa: E402
+from shengji_bot.train.learner import PopulationNet, pick_device  # noqa: E402
 from shengji_bot.train.trainer import (  # noqa: E402
     CheckpointError,
     Config,
@@ -35,26 +35,19 @@ def tiny_config(**kw):
 
 
 def test_level_ladder_is_what_we_promise():
-    assert [n for n, level in LEVELS.items() if level.spec.tier == 4] == [4, 5]
-    assert [n for n, level in LEVELS.items() if level.spec.worlds] == [5]
-    effort = {}
-    for n, level in LEVELS.items():
-        effort[n] = level.generations * level.rounds + effort.get(level.parent, 0)
-        if level.parent:
-            parent = LEVELS[level.parent].spec
-            assert (level.spec.hidden, level.spec.setup_hidden) == (
-                parent.hidden,
-                parent.setup_hidden,
-            )
-        bundled = load_model(level.spec.name)
-        assert (bundled.name, bundled.tier) == (level.spec.name, level.spec.tier)
-        assert bundled.worlds == level.spec.worlds
-    assert list(effort.values()) == sorted(effort.values())
+    assert [n for n, level in LEVELS.items() if level.spec.tier >= 4] == [4, 5, 6]
+    assert [n for n, level in LEVELS.items() if level.spec.worlds] == [5, 6]
+    for level in LEVELS.values():
+        Config(**level.config)
+        if level.spec.name in available():  # level 6 takes hours to train
+            bundled = load_model(level.spec.name)
+            for key in ("name", "tier", "worlds", "width", "depth"):
+                assert getattr(bundled, key) == getattr(level.spec, key)
 
 
 def test_models_load_by_name_or_path():
     assert BUNDLED == Path(shengji_bot.__file__).parent / "models"
-    assert {level.spec.name for level in LEVELS.values()} <= set(available())
+    assert {f"level{n}" for n in range(1, 6)} <= set(available())
     assert load_model(BUNDLED / "level1.npz").name == "level1"
     with pytest.raises(FileNotFoundError, match="level1"):
         load_model("level99")
@@ -105,30 +98,31 @@ def test_selection_replaces_the_weakest():
     assert select([0.3], 0.01, rng) == []
 
 
-def test_learning_from_search(tmp_path):
-    config = tiny_config(search_share=0.1, search_worlds=4, search_width=3, share_data=True)
-    spec = replace(TINY, tier=5, worlds=8, depth=1)
-    trainer = Trainer(spec, config, Stop(1), tmp_path)
-    seen, learn = [], trainer.learn
+def test_belief_network_learns_who_holds_what(tmp_path):
+    spec = replace(TINY, name="belief", tier=5, worlds=4, depth=1, belief_hidden=(32,))
+    config = tiny_config(share_data=True, rounds=6000, belief_lr=0.01, batch=256)
+    config.formats = {(4, 2, 0): 1.0}
+    model = train(spec, config, Stop(2), tmp_path / "b.npz", runs=tmp_path, log=lambda _: None)
+    history = [json.loads(h) for h in (tmp_path / "belief/history.jsonl").read_text().splitlines()]
+    assert history[-1]["belief"] < 1.25  # chance is about 1.26 nats per card
+    kept = Model.load(tmp_path / "b.npz")
+    assert len(kept.belief) == 2 and kept.agent().belief_net is not None
+    assert model.agent(search=False).belief_net is None
+    # It continues from a checkpoint and passes to a wider child.
+    child = replace(spec, name="child", hidden=(24, 16), belief_hidden=(48,))
+    train(child, config, Stop(1), tmp_path / "c.npz", runs=tmp_path, start_from="belief")
 
-    def spy(net, parts, decay, labels=()):
-        seen.append(sum(len(rows[0]) for rows in labels))
-        return learn(net, parts, decay, labels)
 
-    trainer.learn = spy
-    model = trainer.run()
-    assert max(seen) > 100 and (model.tier, model.worlds, model.depth) == (5, 8, 1)
-
-
-def test_weighted_step_matches_plain_step():
-    x = torch.randint(0, 200, (1, 8, 12), dtype=torch.uint8)
-    y, lr, nets = torch.rand(1, 8, 3), torch.tensor([0.01]), []
-    for weight in (None, torch.full((1, 8), 1 / 8)):
-        torch.manual_seed(3)
-        nets.append(PopulationNet(1, 12, (6,), torch.device("cpu")))
-        nets[-1].step(x, y, lr, weight)
-    for a, b in zip(nets[0].params, nets[1].params, strict=True):
-        assert torch.allclose(a, b, atol=1e-6)
+def test_wider_networks_start_out_equal():
+    small = PopulationNet(3, 12, (6, 4), torch.device("cpu"))
+    x = torch.randint(0, 100, (3, 9, 12), dtype=torch.uint8)
+    small.step(x, torch.rand(3, 9, 3), torch.full((3,), 0.01))
+    big = PopulationNet(5, 12, (10, 7), torch.device("cpu"))
+    big.load(small.state(), grow=True)
+    members = [0, 1, 2, 0, 1]
+    want, got = small.forward(x.float()), big.forward(x[members].float())
+    assert torch.allclose(want[members], got, rtol=1e-4)
+    big.step(x[members], torch.rand(5, 9, 3), torch.full((5,), 0.01))  # and can go on
 
 
 def test_mutation_stays_in_range():
@@ -171,8 +165,10 @@ def test_train_save_load_and_resume(tmp_path):
     assert child.generation == 0 and child.genes == parent.genes
     with pytest.raises(CheckpointError, match="no run"):
         go(1, replace(TINY, name="other"), start_from="missing")
-    with pytest.raises(CheckpointError, match="hidden"):
-        go(1, replace(TINY, name="other", hidden=(8,)), start_from="tiny")
+    with pytest.raises(CheckpointError, match="larger"):
+        go(1, replace(TINY, name="other", hidden=(8, 8)), start_from="tiny")
+    with pytest.raises(CheckpointError, match="another name"):
+        go(1, replace(TINY, hidden=(8, 8)))
 
 
 def test_training_stops_at_the_nearest_limit(tmp_path):
@@ -246,3 +242,19 @@ def test_checkpoints_need_the_same_population(tmp_path):
     Trainer(TINY, tiny_config(), Stop(1), tmp_path).save()
     with pytest.raises(CheckpointError, match="--population"):
         Trainer(TINY, tiny_config(population=4), Stop(1), tmp_path).resume()
+
+
+def test_half_precision_gradients_agree():
+    if pick_device().type == "cpu":
+        pytest.skip("no GPU")
+    x = (torch.rand(2, 4096, 300) < 0.1).to(torch.uint8) * 100
+    y, lr, after = torch.rand(2, 4096, 3) - 0.5, torch.full((2,), 1e-3), []
+    for half in (False, True):
+        torch.manual_seed(0)
+        net = PopulationNet(2, 300, (256, 128), pick_device())
+        net.half = half
+        for _ in range(3):
+            net.step(x.to(net.device), y.to(net.device), lr.to(net.device))
+        after.append([m.cpu().flatten() for m in net.moment1])
+    for a, b in zip(*after, strict=True):
+        assert torch.cosine_similarity(a, b, dim=0) > 0.999

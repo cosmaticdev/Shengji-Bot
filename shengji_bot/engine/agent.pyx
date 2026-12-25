@@ -6,7 +6,8 @@ cards at random in ways that fit everything known about the other hands, plays e
 deal on, and averages. The other hands are never looked at. With `depth` 0 every deal is
 played to the end. Otherwise it stops at the player's depth-th real choice, where the
 network's own estimate takes over, and half of the plays are dropped again and again so
-that the close ones get more deals.
+that the close ones get more deals. A belief network makes the deals more realistic by
+guessing who holds what from how everyone has played.
 """
 
 import secrets
@@ -14,10 +15,15 @@ import secrets
 import numpy as np
 
 from libc.stdint cimport int8_t, int16_t, int32_t, int64_t, uint8_t
+from libc.math cimport exp
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy, memset
 
 from shengji_bot.engine.features cimport (
+    BELIEF,
+    HOLDERS,
+    MEMORY,
+    SLOTS,
     PLAY_ACTION,
     PLAY_STATE,
     SETUP_DIM,
@@ -25,6 +31,7 @@ from shengji_bot.engine.features cimport (
     encode_bid,
     encode_bury,
     encode_call,
+    encode_holders,
     encode_play,
     encode_state,
 )
@@ -71,6 +78,8 @@ from shengji_bot.engine.rules cimport (
     unit_beatable,
 )
 
+cdef double DEAL_SHARE = 0.05    # of decisions are kept for training the belief network
+
 cdef enum:
     NET = 0
     RANDOM = 1
@@ -85,13 +94,16 @@ ctypedef struct CAgent:
     int tier
     CNet* play
     CNet* setup
+    CNet* belief        # guesses who holds what, for search; may be NULL
     float eps           # chance of a random action
     float goal[3]       # weights of (win, levels, points) in the value being learnt
     int worlds          # sampled deals per decision, 0 for no search
     int width           # plays compared by search
     int depth           # own choices looked ahead, 0 to play to the end
-    float often         # chance that a decision is searched
     int slot            # which learner gets this agent's decisions, or -1
+
+
+ctypedef float Odds[NCARD]
 
 
 ctypedef struct Scratch:
@@ -105,6 +117,8 @@ ctypedef struct Scratch:
     uint8_t setup[MAXO][SETUP_DIM]
     float mean[MAXC][HEADS]     # what search found for each play, if deals[i] > 0
     int deals[MAXC]
+    Odds odds[MAXN + 1]         # belief: how likely each holder is, seat R.n the kitty
+    float logit[BELIEF]
 
 
 # Decisions of one kind, waiting for the round's outcome.
@@ -113,7 +127,6 @@ ctypedef struct Tape:
     float* y            # outcome (win, levels, points)
     int16_t* slot
     int8_t* seat
-    float* weight       # labels only: deals behind each target
     int dim, n, cap
 
 
@@ -283,25 +296,23 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
 
 
 cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
-                     Tape* tape, Tape* labels) noexcept nogil:
-    cdef int i, k
+                     Tape* tape, Tape* deals) noexcept nogil:
+    cdef int k
+    cdef uint8_t answer[BELIEF]
     score_plays(S, R, A, g)
     if S.M.n == 1:
         return 0
     if A.eps > 0 and rnd_unit(g) < A.eps:
         k = rnd_below(g, S.M.n)
     else:
-        if A.worlds > 0 and (A.often >= 1 or rnd_unit(g) < A.often):
+        if A.worlds > 0:
             search(S, S2, R, A, g)
-            if labels != NULL and A.slot >= 0:
-                for i in range(S.M.n):
-                    if S.deals[i] and labels.n < labels.cap:
-                        memcpy(labels.y + HEADS * <size_t>labels.n, S.mean[i], sizeof(S.mean[i]))
-                        labels.weight[labels.n] = S.deals[i]
-                        _tape_add(labels, S.state, PLAY_STATE, S.action[i], PLAY_ACTION, 0, 0)
         k = _argmax(S.q, S.M.n, g)
     if tape != NULL and A.slot >= 0:
         _tape_add(tape, S.state, PLAY_STATE, S.action[k], PLAY_ACTION, A.slot, R.turn)
+    if deals != NULL and A.slot >= 0 and rnd_unit(g) < DEAL_SHARE:
+        encode_holders(R, R.turn, &S.C.V, answer)
+        _tape_add(deals, S.state, PLAY_STATE, answer, BELIEF, 0, 0)
     return k
 
 
@@ -388,9 +399,39 @@ cdef inline double _bury_odds(Round* R, int c) noexcept nogil:
     return 0.02 if R.T.es[c] == TRUMP else 0.3 if card_points(c) else 1.0
 
 
-cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept nogil:
+cdef void _guess_holders(Scratch* S, Round* R, CAgent* A) noexcept nogil:
+    """Fill S.odds from the belief network. Needs the encoded position in S."""
+    cdef real acc[MAXH]
+    cdef double total
+    cdef float* z
+    cdef int c, k, s, me = R.turn
+    net_begin(A.belief, acc)
+    net_input(A.belief, S.state, 0, PLAY_STATE, acc)
+    net_finish(A.belief, acc, S.logit)
+    for c in range(NCARD):
+        z = S.logit + S.C.V.slot[c] * HOLDERS
+        for s in range(R.n + 1):
+            S.odds[s][c] = 1
+        for k in range(HOLDERS):
+            s = R.n if k == MEMORY else (me + k + 1) % R.n if k + 1 < R.n else -1
+            if s >= 0:
+                S.odds[s][c] = exp(min(8.0, max(-8.0, <double>z[k])))
+        # Relative to the average holder, so that cards can be compared as well.
+        total = 0
+        for s in range(R.n):
+            if s != me:
+                total += R.hn[s] * S.odds[s][c]
+        if me != R.landlord:
+            total += R.ksize * S.odds[R.n][c]
+        for s in range(R.n + 1):
+            S.odds[s][c] /= total
+
+
+cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
+                      Odds* odds) noexcept nogil:
     """Copy R into W with the unseen cards dealt at random.
 
+    `odds[s][c]` is how much likelier than chance seat s holds card c, or NULL if unknown.
     Respects hand sizes, shown cards and, if strict, suits and pairs that players have
     run out of. Reads nothing hidden: not the other hands, nor the kitty unless `me`
     buried it. Seat R.n stands for the kitty.
@@ -454,14 +495,14 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
             total = 0
             for i in range(n):
                 if tight[i] != DEALT:
-                    total += _bury_odds(R, cards[i])
+                    total += odds[R.n][cards[i]] if odds != NULL else _bury_odds(R, cards[i])
             roll = rnd_unit(g) * total
             j = -1
             for i in range(n):
                 if tight[i] == DEALT:
                     continue
                 j = i
-                roll -= _bury_odds(R, cards[i])
+                roll -= odds[R.n][cards[i]] if odds != NULL else _bury_odds(R, cards[i])
                 if roll < 0:
                     break
             if j < 0:
@@ -478,7 +519,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
             es = R.T.es[c]
             total = 0
             for s in range(R.n):
-                w[s] = cap[s]
+                w[s] = cap[s] * odds[s][c] if odds != NULL else cap[s]
                 if strict and (R.voids[s][es] or (R.nopair[s][es] and W.hand[s][c])):
                     w[s] = 0
                 total += w[s]
@@ -535,6 +576,10 @@ cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept 
     cdef CAgent P = A[0]
     cdef int i, j, k, w, t, deals, me = R.turn
     cdef int left = min(A.width, S.M.n), stages = 1, budget
+    cdef Odds* odds = NULL
+    if A.belief != NULL:
+        _guess_holders(S, R, A)
+        odds = S.odds
     P.worlds = 0
     P.eps = 0
     for i in range(S.M.n):
@@ -554,7 +599,7 @@ cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept 
         deals = max(1, budget // (stages * left))
         for w in range(deals):
             for t in range(9):
-                if _deal_world(R, me, g, t < 8, &base):
+                if _deal_world(R, me, g, t < 8, &base, odds):
                     break
             for k in range(left):
                 i = order[k]
@@ -585,14 +630,14 @@ cdef void _finish_tape(Tape* t, int start, Round* R) noexcept nogil:
 
 
 cdef void play_round(Scratch* S, Scratch* S2, Round* R, CAgent** who, Rng* deal, Rng* g,
-                     Tape* plays, Tape* setups, Tape* labels) noexcept nogil:
+                     Tape* plays, Tape* setups, Tape* deals) noexcept nogil:
     cdef Bid b
     cdef int card, skip, p0 = plays.n if plays != NULL else 0
     cdef int s0 = setups.n if setups != NULL else 0
     round_draw(R, deal)
     while R.phase != DONE:
         if R.phase == PLAY:
-            card = choose_play(S, S2, R, who[R.turn], g, plays, labels)
+            card = choose_play(S, S2, R, who[R.turn], g, plays, deals)
             apply_play(R, &S.M.p[card])
         elif R.phase == DRAW:
             choose_bid(S, R, who[R.turn], g, setups, &b)
@@ -613,10 +658,11 @@ cdef class Agent:
     cdef CAgent c
     cdef readonly object play_net
     cdef readonly object setup_net
+    cdef readonly object belief_net
 
     def __init__(self, str kind="net", Net play=None, Net setup=None, int tier=4,
                  float eps=0, goal=(1 / 3, 1 / 3, 1 / 3), int worlds=0, int width=5,
-                 int slot=-1, int depth=0, float often=1):
+                 int slot=-1, int depth=0, Net belief=None):
         kinds = {"net": NET, "random": RANDOM, "rules": RULES}
         if kind not in kinds:
             raise ValueError(f"unknown agent kind {kind!r}")
@@ -633,10 +679,17 @@ cdef class Agent:
                 raise ValueError("a net agent needs both networks")
             if play.inputs != PLAY_DIM or setup.inputs != SETUP_DIM:
                 raise ValueError("network does not match this version's features")
+            if play.outputs != HEADS or setup.outputs != HEADS:
+                raise ValueError(f"a value network has {HEADS} outputs")
+            if belief is not None:
+                if belief.inputs != PLAY_STATE or belief.outputs != BELIEF:
+                    raise ValueError("belief network does not match this version's features")
+                self.c.belief = &belief.c
             self.c.play = &play.c
             self.c.setup = &setup.c
         self.play_net = play  # keeps the weights alive
         self.setup_net = setup
+        self.belief_net = belief
         self.c.kind = kinds[kind]
         self.c.tier = tier
         self.c.eps = eps
@@ -645,20 +698,20 @@ cdef class Agent:
         self.c.width = width
         self.c.slot = slot
         self.c.depth = depth
-        self.c.often = often
 
 
 GAME_FIELDS = ("players", "decks", "finding_friends", "rank", "landlord", "seed")
 
 
 def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] seats,
-               int64_t seed, int play_cap=0, int setup_cap=0, int label_cap=0):
+               int64_t seed, int play_cap=0, int setup_cap=0, int deal_cap=0):
     """Play one round per row of `games` (columns GAME_FIELDS; landlord -1 = open bid).
 
     seats[g, s] is the index of the agent in seat s. Releases the GIL, so call it from
-    several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups, labels).
-    plays and setups are (features, outcomes, slots) of recorded decisions, and labels are
-    (features, expected outcomes, deals) of plays that search looked at; None if not asked for.
+    several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups, deals).
+    plays and setups are (features, outcomes, slots) of recorded decisions. deals holds some of
+    the positions, each followed by the answer a belief network should give. All three are
+    None unless there is room for them.
     """
     cdef int n_games = games.shape[0], i, s, n = len(agents)
     cdef CAgent* pool
@@ -667,10 +720,11 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef Scratch* S2
     cdef Round* R
     cdef Rng deal, g
-    cdef Tape tp, ts, tl
+    cdef Tape tp, ts, td
     cdef Tape* ptp = NULL
     cdef Tape* pts = NULL
-    cdef Tape* ptl = NULL
+    cdef Tape* ptd = NULL
+    cdef uint8_t[:, ::1] dx
     if games.shape[1] != 6 or seats.shape[1] != MAXN or seats.shape[0] != n_games:
         raise ValueError("bad shapes")
     for i in range(n_games):
@@ -692,10 +746,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef int16_t[::1] sk
     cdef int8_t[::1] pe
     cdef int8_t[::1] se
-    cdef uint8_t[:, ::1] lx
-    cdef float[:, ::1] ly
-    cdef float[::1] lw
-    pa = sa = la = None
+    pa = sa = da = None
     if play_cap > 0:
         pa = (np.empty((play_cap, PLAY_DIM), np.uint8), np.empty((play_cap, 3), np.float32),
               np.empty(play_cap, np.int16))
@@ -712,13 +763,11 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         ts.x, ts.y, ts.slot, ts.seat = &sx[0, 0], &sy[0, 0], &sk[0], &se[0]
         ts.dim, ts.n, ts.cap = SETUP_DIM, 0, setup_cap
         pts = &ts
-    if label_cap > 0:
-        la = (np.empty((label_cap, PLAY_DIM), np.uint8), np.empty((label_cap, HEADS), np.float32),
-              np.empty(label_cap, np.float32))
-        lx, ly, lw = la
-        tl.x, tl.y, tl.weight, tl.slot, tl.seat = &lx[0, 0], &ly[0, 0], &lw[0], NULL, NULL
-        tl.dim, tl.n, tl.cap = PLAY_DIM, 0, label_cap
-        ptl = &tl
+    if deal_cap > 0:
+        da = np.empty((deal_cap, PLAY_STATE + BELIEF), np.uint8)
+        dx = da
+        td.x, td.slot, td.dim, td.n, td.cap = &dx[0, 0], NULL, PLAY_STATE + BELIEF, 0, deal_cap
+        ptd = &td
     pool = <CAgent*>malloc(max(1, n) * sizeof(CAgent))
     S = _scratch()
     S2 = _scratch()
@@ -740,7 +789,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
                            games[i, 4], &deal)
                 for s in range(R.n):
                     who[s] = &pool[seats[i, s]]
-                play_round(S, S2, R, who, &deal, &g, ptp, pts, ptl)
+                play_round(S, S2, R, who, &deal, &g, ptp, pts, ptd)
                 for s in range(R.n):
                     outcome(R, s, &o[i, s, 0])
                 pv[i] = R.att
@@ -753,9 +802,9 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         pa = tuple(a[:tp.n] for a in pa)
     if sa is not None:
         sa = tuple(a[:ts.n] for a in sa)
-    if la is not None:
-        la = tuple(a[:tl.n] for a in la)
-    return out, points, pa, sa, la
+    if da is not None:
+        da = da[:td.n]
+    return out, points, pa, sa, da
 
 
 cdef class Player:
@@ -785,8 +834,13 @@ cdef class Player:
         cdef int t, s, c
         if table.R.phase != PLAY:
             raise ValueError("not in the play phase")
+        cdef Odds* odds = NULL
+        if self.agent.c.belief != NULL:
+            encode_state(&table.R, table.R.turn, self.agent.c.tier, &self.S.C, self.S.state)
+            _guess_holders(self.S, &table.R, &self.agent.c)
+            odds = self.S.odds
         for t in range(9):
-            if _deal_world(&table.R, table.R.turn, &self.g, t < 8, &W):
+            if _deal_world(&table.R, table.R.turn, &self.g, t < 8, &W, odds):
                 break
         hands = [[c for c in range(NCARD) for _ in range(W.hand[s][c])] for s in range(W.n)]
         return hands, [c for c in range(NCARD) for _ in range(W.kitty[c])]

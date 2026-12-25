@@ -8,7 +8,10 @@
 //!   {"op":"bids","rank":r,"seat":i,"landlord":i|null,"decks":d,"hand":[..],
 //!    "bids":[[seat,card,count]],"policy":[bidding,joker_bids,reinforce]}        -> [[card,count]]
 //!   {"op":"score","points":p,"decks":d,"small":bool}  -> levels won by the defenders (or < 0)
-//! Rank 13 is the no-trump rank. Policies are numbered as in shengji_bot/house.py. Cards use the numbering documented in shengji_bot/engine/rules.pyx.
+//! Rank 13 is the no-trump rank. Policies are numbered as in shengji_bot/house.py. Cards use
+//! the numbering documented in shengji_bot/engine/rules.pyx. The first three ops also take
+//! "rules", which is HouseRules.trick_rules(), and "score" takes
+//! "scoring":[step,extra,turnover,deadzone,even]. Whole rounds are in bin/site.rs.
 
 use std::io::{self, BufRead, Write};
 
@@ -63,20 +66,52 @@ fn cards(v: &Value) -> Vec<Card> {
         .collect()
 }
 
-fn format(trump: Trump, lead: &[Card]) -> TrickFormat {
-    TrickFormat::from_cards(
-        trump,
-        TractorRequirements::default(),
-        lead,
-        None,
-        CompoundFormats::default(),
-    )
-    .unwrap()
+struct Rules {
+    draw: TrickDrawPolicy,
+    throws: ThrowEvaluationPolicy,
+    tractors: TractorRequirements,
+    bombs: BombPolicy,
+    compound: CompoundFormats,
 }
 
-fn units(trump: Trump, lead: &[Card]) -> Value {
+fn rules(q: &Value) -> Rules {
+    let n = |i: usize| q["rules"][i].as_i64().unwrap_or(0);
+    Rules {
+        draw: match n(0) {
+            0 => TrickDrawPolicy::NoProtections,
+            1 => TrickDrawPolicy::LongerTuplesProtected,
+            2 => TrickDrawPolicy::OnlyDrawTractorOnTractor,
+            3 => TrickDrawPolicy::LongerTuplesProtectedAndOnlyDrawTractorOnTractor,
+            _ => TrickDrawPolicy::NoFormatBasedDraw,
+        },
+        throws: match n(1) {
+            0 => ThrowEvaluationPolicy::All,
+            1 => ThrowEvaluationPolicy::Highest,
+            _ => ThrowEvaluationPolicy::TrickUnitLength,
+        },
+        tractors: TractorRequirements {
+            min_count: (2 + n(2)) as usize,
+            min_length: (2 + n(3)) as usize,
+        },
+        bombs: match n(4) {
+            0 => BombPolicy::NoBombs,
+            1 => BombPolicy::AllowBombs,
+            _ => BombPolicy::AllowBombsSuitFollowing,
+        },
+        compound: CompoundFormats {
+            rainbows: Some(n(5) as usize).filter(|n| *n > 0),
+        },
+    }
+}
+
+fn format(trump: Trump, q: &Value) -> TrickFormat {
+    let r = rules(q);
+    TrickFormat::from_cards(trump, r.tractors, &cards(&q["lead"]), None, r.compound).unwrap()
+}
+
+fn units(trump: Trump, q: &Value) -> Value {
     // TrickFormat keeps its units private, but serialises them.
-    let v = serde_json::to_value(format(trump, lead)).unwrap();
+    let v = serde_json::to_value(format(trump, q)).unwrap();
     let parsed: Vec<TrickUnit> = serde_json::from_value(v["units"].clone()).unwrap();
     parsed
         .iter()
@@ -98,20 +133,21 @@ fn trick(trump: Trump, q: &Value) -> Value {
     for (p, h) in players.iter().zip(q["hands"].as_array().unwrap()) {
         hands.add(*p, cards(h)).unwrap();
     }
-    let mut trick = Trick::new(trump, players.iter().copied(), BombPolicy::NoBombs);
+    let r = rules(q);
+    let mut trick = Trick::new(trump, players.iter().copied(), r.bombs);
     let mut ok = vec![];
     for (p, play) in players.iter().zip(q["plays"].as_array().unwrap()) {
         let result = trick.play_cards(PlayCards {
             id: *p,
             hands: &mut hands,
             cards: &cards(play),
-            trick_draw_policy: TrickDrawPolicy::NoProtections,
-            throw_eval_policy: ThrowEvaluationPolicy::All,
+            trick_draw_policy: r.draw,
+            throw_eval_policy: r.throws,
             format_hint: None,
             hide_throw_halting_player: false,
-            tractor_requirements: TractorRequirements::default(),
-            bomb_policy: BombPolicy::NoBombs,
-            compound_formats: CompoundFormats::default(),
+            tractor_requirements: r.tractors,
+            bomb_policy: r.bombs,
+            compound_formats: r.compound.clone(),
         });
         ok.push(result.is_ok());
         if result.is_err() {
@@ -190,9 +226,19 @@ fn score(q: &Value) -> Value {
     let decks = vec![Deck::default(); q["decks"].as_u64().unwrap() as usize];
     let points = q["points"].as_i64().unwrap() as isize;
     let small = q["small"].as_bool().unwrap();
-    let r =
-        compute_level_deltas(&GameScoringParameters::default(), &decks, points, small).unwrap();
-    json!(r.landlord_delta as i64 - r.non_landlord_delta as i64)
+    let mut scoring = serde_json::to_value(GameScoringParameters::default()).unwrap();
+    if let Some(v) = q["scoring"].as_array() {
+        scoring["step_size_per_deck"] = v[0].clone();
+        scoring["step_adjustments"] = json!({ decks.len().to_string(): v[1] });
+        scoring["num_steps_to_non_landlord_turnover"] = v[2].clone();
+        scoring["deadzone_size"] = v[3].clone();
+        scoring["truncate_zero_crossing_window"] = json!(v[4] == 0);
+    }
+    let scoring: GameScoringParameters = serde_json::from_value(scoring).unwrap();
+    match compute_level_deltas(&scoring, &decks, points, small) {
+        Ok(r) => json!(r.landlord_delta as i64 - r.non_landlord_delta as i64),
+        Err(_) => Value::Null,
+    }
 }
 
 fn main() {
@@ -211,13 +257,13 @@ fn main() {
             None => Trump::NoTrump { number },
         };
         let answer = match q["op"].as_str().unwrap() {
-            "legal" => json!(format(trump, &cards(&q["lead"])).is_legal_play(
+            "legal" => json!(format(trump, &q).is_legal_play(
                 &Card::count(cards(&q["hand"])),
                 &cards(&q["play"]),
-                TrickDrawPolicy::NoProtections,
-                BombPolicy::NoBombs,
+                rules(&q).draw,
+                rules(&q).bombs,
             )),
-            "units" => units(trump, &cards(&q["lead"])),
+            "units" => units(trump, &q),
             "bids" => bids(&q),
             "score" => score(&q),
             "trick" => trick(trump, &q),

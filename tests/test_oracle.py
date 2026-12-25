@@ -14,7 +14,7 @@ import pytest
 
 from shengji_bot.engine.game import Table, levels_for
 from shengji_bot.engine.rules import Rules
-from shengji_bot.house import CHOICES, HouseRules
+from shengji_bot.house import CHOICES, PAGE, HouseRules
 
 ORACLE = Path(__file__).parents[1] / "tools/oracle/target/release/shengji-oracle"
 CASES = int(os.environ.get("ORACLE_CASES", 4000))
@@ -69,21 +69,35 @@ def structured_lead(rng, rules, cards):
     return rng.sample(cards, rng.randint(1, min(len(cards), 8)))
 
 
+def random_tricks(rng):
+    """Trick rules, half the time the usual ones."""
+    if rng.random() < 0.5:
+        return PAGE.trick_rules()
+    return HouseRules(
+        protect=rng.choice(CHOICES["protect"]),
+        throw_win=rng.choice(CHOICES["throw_win"]),
+        bombs=rng.choice(CHOICES["bombs"]),
+        tractor_width=rng.choice([2, 2, 2, 3]),
+        tractor_length=rng.choice([2, 2, 2, 3]),
+    ).trick_rules()
+
+
 def cases(seed, n):
     rng = random.Random(seed)
     for _ in range(n):
         rank, suit = random_trump(rng)
-        rules = Rules(rank, suit)
+        rules = Rules(rank, suit, policy := random_tricks(rng))
         es = rng.choice([e for e in range(5) if suit_cards(rules, e)])
-        yield rng, rank, suit, rules, es, rng.choice([2, 2, 3, 4])
+        trump = {"rank": rank, "suit": suit, "rules": policy}
+        yield rng, trump, rules, es, rng.choice([1, 2, 2, 2, 3, 4, 5, 6])
 
 
 def test_units_match():
     queries, ours = [], []
-    for rng, rank, suit, rules, es, decks in cases(1, CASES):
+    for rng, trump, rules, es, decks in cases(1, CASES):
         deck = dense_deck(rng, rules, decks, es)
         lead = rng.sample(deck, rng.randint(1, min(len(deck), 12)))
-        queries.append({"op": "units", "rank": rank, "suit": suit, "lead": lead})
+        queries.append({"op": "units", "lead": lead, **trump})
         ours.append([[w, cards] for w, cards in rules.units(lead)])
     for q, a, b in zip(queries, ours, ask(queries), strict=True):
         assert a == b, q
@@ -91,7 +105,7 @@ def test_units_match():
 
 def test_follow_legality_matches():
     queries, ours = [], []
-    for rng, rank, suit, rules, es, decks in cases(2, CASES):
+    for rng, trump, rules, es, decks in cases(2, CASES):
         deck = dense_deck(rng, rules, decks, es)
         rng.shuffle(deck)
         cut = rng.randint(1, len(deck) - 1)
@@ -104,10 +118,7 @@ def test_follow_legality_matches():
                 play = rng.sample(in_suit, len(lead))
             else:
                 play = rng.sample(hand, len(lead))
-            queries.append(
-                {"op": "legal", "rank": rank, "suit": suit, "hand": hand, "lead": lead,
-                 "play": play}
-            )  # fmt: skip
+            queries.append({"op": "legal", "hand": hand, "lead": lead, "play": play, **trump})
             ours.append(rules.is_legal_follow(hand, lead, play))
     theirs = ask(queries)
     assert 0.1 < sum(theirs) / len(theirs) < 0.95, "test cases are lopsided"
@@ -117,7 +128,7 @@ def test_follow_legality_matches():
 
 def test_throws_and_winners_match():
     queries, ours = [], []
-    for rng, rank, suit, rules, es, decks in cases(3, CASES):
+    for rng, trump, rules, es, decks in cases(3, CASES):
         deck = dense_deck(rng, rules, decks, es)
         trumps = [c for c in suit_cards(rules, 4) for _ in range(decks)] if es != 4 else []
         rng.shuffle(deck)
@@ -146,7 +157,7 @@ def test_throws_and_winners_match():
             plays.append(play)
         if None in plays:
             continue
-        queries.append({"op": "trick", "rank": rank, "suit": suit, "hands": hands, "plays": plays})
+        queries.append({"op": "trick", "hands": hands, "plays": plays, **trump})
         ours.append(
             {"led": sorted(led), "ok": [True] * 4, "winner": rules.winner([led, *plays[1:]])}
         )
@@ -185,19 +196,27 @@ def test_bids_match():
                 table.pass_bid()
     assert sum(len(a) > 1 for a in ours) > 50
     for q, a, b in zip(queries, ours, ask(queries), strict=True):
-        # The original lets a seat match the top bid again and again with the same cards.
-        mine = [bid[1:] for bid in q["bids"] if bid[0] == q["seat"]]
-        again = q["policy"][2] == 2 and mine and mine[-1][1] == q["bids"][-1][2]
-        if again and mine[-1] in b and mine[-1] not in a:
-            b.remove(mine[-1])
         assert a == b, q
 
 
 def test_scores_match():
-    queries = [
-        {"op": "score", "points": p, "decks": d, "small": False}
-        for d in (2, 3, 4)
-        for p in range(-200, 1500, 5)
-    ]
-    for q, theirs in zip(queries, ask(queries), strict=True):
-        assert levels_for(q["points"], q["decks"], uncapped=True) == theirs, q
+    queries, ours, rng = [], [], random.Random(5)
+    for i in range(300):
+        decks = 2 + i if i < 3 else rng.randint(1, 8)
+        scoring = [20, 0, 2, 1, 0]
+        if i >= 3:
+            scoring = [rng.choice([10, 15, 20, 25, 30]), rng.choice([0, 0, -5, 5, 10]),
+                       rng.randint(1, 4), rng.randint(0, 3), rng.randint(0, 1)]  # fmt: skip
+        names = ("step", "step_extra", "turnover", "deadzone", "even_steps")
+        house = HouseRules(uncapped=True, **dict(zip(names, scoring, strict=True)))
+        for points in range(-200, 1500, 5) if i < 3 else range(-60, 160 * decks, 25):
+            queries.append({"op": "score", "points": points, "decks": decks, "small": False,
+                            "scoring": scoring})  # fmt: skip
+            try:
+                ours.append(levels_for(points, decks, house=house))
+            except ValueError:
+                ours.append(None)
+    for q, a, b in zip(queries, ours, ask(queries), strict=True):
+        # The original gives up on scores more than fifty levels away.
+        assert a == b or (b is None and a is not None and abs(a) > 45), q
+    assert sum(a is not None for a in ours) > len(ours) / 2

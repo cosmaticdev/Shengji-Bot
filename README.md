@@ -8,9 +8,9 @@ that plays out possible deals before it commits.
 
 - **Fast.** The rules, bots, network inference and self-play are Cython running without the
   GIL, so every core plays at once.
-- **Correct.** Move legality is a port of
-  [rbtying/shengji](https://github.com/rbtying/shengji), tested against the original Rust
-  code on random positions, as are bids and scores.
+- **Correct.** The rules are a port of [rbtying/shengji](https://github.com/rbtying/shengji),
+  the online game, with every option it has. Tests replay whole rounds in the original Rust
+  code, with random settings, and compare each step.
 - **Honest.** Bots see their own hand and what is public. Tests rearrange the hidden cards
   and check that no decision changes.
 
@@ -120,8 +120,12 @@ Over all tables and [house rules](#house-rules) together, the margins are smalle
 wins 52.0% of rounds against level 4, too close to call after 960 rounds.
 
 Training all five took about 45 minutes on an Apple M5 (10 cores, 16 GB). On that machine
-`shengji bench` now measures 9,900 rounds per second for level 4 and 160,000 for the
+`shengji bench` now measures 9,900 rounds per second for level 4 and 154,000 for the
 rule-based bot.
+
+These levels were trained before the bots could play with one deck, more than eight players or
+the [rarer options](#rarer-options). They follow those rules correctly but have never practised
+them. [Retraining](#retraining-the-levels) fixes that.
 
 ## Training your own
 
@@ -140,6 +144,7 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 
 | Option | Meaning |
 |---|---|
+| `--title "My Bot"` | display name stored in the file (default: Untitled) |
 | `--time 1h30m` | stop after this much training time |
 | `--generations N` | stop after N generations |
 | `--total-rounds N` | stop after N self-play rounds |
@@ -162,12 +167,19 @@ and `history.jsonl`, which records fitness, evolved settings and strength agains
 rule-based bot. Stop with Ctrl-C and run the same command to continue. Limits count the whole
 run, so raising one trains a finished bot further.
 
+### Retraining the levels
+
 The levels are only recipes for this trainer. They live in
-[train_levels.py](train_levels.py), which retrains them all or just the ones you name:
+[train_levels.py](train_levels.py), which retrains them all or just the ones you name. On
+another computer, clone the project, install it with the right [GPU build](#gpus), and run:
 
 ```bash
-python train_levels.py 1 2 3
+python train_levels.py 1 2 3 4 5
 ```
+
+That practises every table and option below and replaces the bundled files. Add `--fresh` where
+older checkpoints are in `runs/`. To continue a run from elsewhere, copy its folder in `runs/`
+first.
 
 ### GPUs
 
@@ -199,8 +211,18 @@ cores help just as much. Small networks gain less.
 
 ### Weight files
 
-A model is one `.npz` file (NumPy arrays plus JSON metadata). Export it for other tools as
-safetensors or a PyTorch file:
+A model is one `.npz` file (NumPy arrays plus JSON metadata). The metadata has the display name
+and the number of parameters, and both are printed when a model is saved. To rename one:
+
+```bash
+shengji export mybot renamed.npz --title "Dragon"
+```
+
+`format` in the metadata is 5 for bots that have practised the rarer options, which need more
+inputs. Bots that never saw them, such as the bundled ones, are saved as format 4, so programs
+that read only that still work. `dims` has the number of inputs.
+
+Export for other tools as safetensors or a PyTorch file:
 
 ```bash
 shengji export level4 level4.safetensors
@@ -263,7 +285,7 @@ standard errors), and otherwise says that the two are too close to call.
 |---|---|
 | `--rounds N`, `--time 10m` | give up after this much |
 | `--full` | play all rounds even when the answer is clear, for a more exact gap |
-| `--every-format` | all 24 tables: 4-8 players, 2-4 decks, fixed teams and finding friends |
+| `--every-format` | all 32 tables: 4-8 players, 1-4 decks, fixed teams and finding friends |
 | `--format 4p2d 5p3d-ff` | only these tables |
 | `--house site` | play by other [house rules](#house-rules), or `mixed` |
 | `--no-search` | compare the networks alone, which is far faster |
@@ -289,19 +311,34 @@ print(table.result)
 `Table` validates everything, so people and other programs can use it as a referee:
 `table.is_legal(cards)`, `table.play(cards)`, `table.bids()`, and so on.
 
+If the game runs somewhere else, such as on a website, describe what one player sees. Then
+report every play, including the bot's own:
+
+```python
+from shengji_bot.house import SITE
+
+view = Table.from_view(2, hand, landlord=0, suit=1, bids=[(0, 13, 1)], house=SITE)
+if view.turn == 2:
+    phase, cards = bot.choose(view)
+view.record([39, 39])  # what the seat to act played
+```
+
+`from_view` also covers the earlier phases: `phase="draw"`, `"bury"`, `"steal"` or `"call"`.
+
 ## Rules
 
-The game follows [Robert Ying's rules](https://robertying.com/shengji/rules.html): 4-8 players,
-2-4 decks, fixed teams (升级) or finding friends (找朋友), no-trump bids, throws, and the kitty
-multiplier.
+The game follows [Robert Ying's rules](https://robertying.com/shengji/rules.html), with fixed
+teams (升级) or finding friends (找朋友), for 4-16 players and any number of decks from one up to
+one per player. The online game sets no limit on players; 16 is this project's.
 
 If nobody bids, the first kitty card sets the trump; in the opening round the cards are dealt
 again.
 
-Bots practise all 24 combinations of players, decks and teams. The usual game, four players
-with two decks, gets 29% of the rounds. Half of all rounds follow the rules page, a quarter
-the defaults of the [online game](https://github.com/rbtying/shengji), and a quarter random
-house rules. The networks are told which rules apply.
+Bots mostly practise tables of 4-8 players with 1-4 decks, and now and then larger ones. The
+usual game, four players with two decks, gets 23% of the rounds. Half of all rounds follow the
+rules page, a quarter the defaults of the
+[online game](https://github.com/rbtying/shengji), and a quarter random house rules. The
+networks are told which rules apply.
 
 ### House rules
 
@@ -314,8 +351,8 @@ shengji play level4 --format 6p3d-ff --house site,friends=1,throw_penalty
 
 | Option | Default | Others |
 |---|---|---|
-| `friends` | half the players, less one | how many friends to name, 1-3 |
-| `kitty` | the usual size | any size up to 20 that deals evenly |
+| `friends` | half the players, less one | how many friends to name, up to all players but two |
+| `kitty` | the usual size | any size, also 0; cards are taken out if it does not deal evenly |
 | `power` | off | the kitty counts 2^n times instead of 2n, for a last trick won with n cards |
 | `throw_penalty` | off | ten points for a failed throw |
 | `bonus` | off (`site`: on) | an extra level for defending with fewer friends than named |
@@ -331,9 +368,28 @@ shengji play level4 --format 6p3d-ff --house site,friends=1,throw_penalty
 Off the rules page, ranks go on to a no-trump rank after ace, where only jokers are trump. A
 `mixed` value trains or compares under the mix described above.
 
-The online game has a few more options that change play, which are not supported: other rules
-for following and drawing out tuples, tractor sizes, bombs, shortened or special decks,
-custom point steps, and passing the kitty on.
+#### Rarer options
+
+| Option | Default | Others |
+|---|---|---|
+| `protect` | `none` | what following suit does not ask for: `longer` tuples than led, `tractors`, `both`, `all` |
+| `throw_win` | `all` | to beat a throw with trumps, win its `highest` card or `longest` part only |
+| `tractor_width`, `tractor_length` | 2, 2 | copies of each card, and cards in a row, that make a tractor |
+| `bombs` | `never` | four or more of a kind beat other plays: `any` time, or if you `follow` suit |
+| `rainbow` | 0 | lead cards of one rank in all four suits, at least this many |
+| `steal` | off | after the kitty is buried, a higher bid takes it and changes the trump |
+| `jacks` | off | at rank jack, defenders who lose the last trick to a single jack go back to two |
+| `step`, `step_extra` | 20, 0 | points per level: this much per deck, plus this much |
+| `turnover`, `deadzone` | 2, 1 | levels' worth of points to win the deal, and more before gaining a level |
+| `even_steps` | off | no extra level for keeping the attackers to nothing |
+| `lowest` | all from two | lowest rank per deck, such as `lowest=5/5` for two decks without 2-4 |
+| `no_small`, `no_big` | 0 | decks without the small or the big joker |
+| `advance` | `last` | ranks that must be defended: also `points` (5, 10, K), or none (`free`) |
+| `last_rank` | `ace` (`site`: `no-trump`) | the rank that wins the match |
+
+Players may also bid with different ranks in an opening round, take back bids and plays, and
+end a round early once the points left cannot matter (type `end`). The online game's other
+settings only change what the screen shows.
 
 ## Project layout
 
@@ -351,7 +407,7 @@ shengji_bot/
   evaluate.py           duplicate-deal matches and Elo
   match.py, play.py     whole matches and the terminal game
 train_levels.py         recipes for the levels; edit this to change them
-tools/oracle/           runs the original Rust rules for comparison
+tools/oracle/           runs the original Rust rules and whole games for comparison
 ```
 
 ## Tests
@@ -365,6 +421,12 @@ otherwise. To include it, build it first:
 
 ```bash
 cargo build --release --manifest-path tools/oracle/Cargo.toml
+```
+
+It replays 60 random rounds. For more, set `SITE_ROUNDS`:
+
+```bash
+SITE_ROUNDS=2000 pytest tests/test_site.py
 ```
 
 After editing a `.pyx` file, rebuild with `python setup.py build_ext --inplace`.

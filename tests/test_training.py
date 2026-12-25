@@ -264,13 +264,16 @@ def test_model_files_say_what_they_are(tmp_path):
     """The online game reads the name, the format and the number of weights from the file."""
     model, path = load_model("level2"), tmp_path / "my-bot.npz"
     model.name = "  My Bot "
+    # As if it had never seen the rules that came with format 5.
+    for net in ("play", "setup"):
+        getattr(model, net)[0][0][added_inputs(net)] = 0
     model.save(path)
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
         weights = {k: z[k] for k in z.files if k != "meta"}
     assert meta["name"] == "My Bot" and all(w.dtype == np.float16 for w in weights.values())
     assert meta["params"] == sum(w.size for w in weights.values()) == model.params
-    # It never saw the rules that came with format 5, so older programs can still read it.
+    # The new inputs say nothing, so they are left out and older programs can still read it.
     assert meta["format"] == 4 and meta["dims"] == OLD_DIMS[4] | {"one": DIMS["one"]}
     assert len(weights["play_w0"]) == OLD_DIMS[4]["play_state"] + OLD_DIMS[4]["play_action"]
     size = f"{path.stat().st_size:,} bytes"

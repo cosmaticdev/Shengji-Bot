@@ -26,8 +26,13 @@ def tiny_config(**kw):
 def test_level_ladder_is_what_we_promise():
     assert [n for n, level in LEVELS.items() if level.counts_cards] == [4, 5]
     assert [n for n, level in LEVELS.items() if level.worlds] == [5]
-    effort = [level.generations * level.rounds for level in LEVELS.values()]
-    assert effort == sorted(effort)
+    effort = {}
+    for n, level in LEVELS.items():
+        effort[n] = level.generations * level.rounds + effort.get(level.parent, 0)
+        if level.parent:
+            parent = LEVELS[level.parent]
+            assert (level.hidden, level.setup_hidden) == (parent.hidden, parent.setup_hidden)
+    assert list(effort.values()) == sorted(effort.values())
 
 
 def test_members_learn_independently():
@@ -89,6 +94,9 @@ def test_train_save_load_and_resume(tmp_path):
     # Starting over replaces the history instead of adding to it.
     train_level(TINY, tiny_config(), runs, models, resume=False)
     assert len(history.read_text().splitlines()) == 2
+    child = Trainer(replace(TINY, number=5), tiny_config(), runs / "level5")
+    assert not child.inherit(runs / "level1") and child.inherit(runs / "level4")
+    assert child.generation == 0 and child.genes[0].lr == again.genes[0].lr
     model.save(tmp_path / "copy.npz")
     assert Model.load(tmp_path / "copy.npz").goal == model.goal
 

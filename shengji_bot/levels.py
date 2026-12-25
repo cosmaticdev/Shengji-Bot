@@ -19,6 +19,8 @@ class Level:
 
     `tier` is the information tier of shengji_bot/engine/features.pyx: 4 counts cards.
     `worlds` is how many sampled deals the level plays out before each trick decision.
+    `parent` is the level whose final population this one starts from, so its
+    generations come on top of the parent's. The two must have the same shape.
     """
 
     number: int
@@ -30,6 +32,7 @@ class Level:
     rounds: int  # self-play rounds per generation, over the whole population
     worlds: int = 0
     width: int = 5
+    parent: int | None = None
 
     @property
     def counts_cards(self) -> bool:
@@ -41,9 +44,9 @@ LEVELS = {
     for level in (
         Level(1, "Novice", 1, (32,), (32,), 4, 20_000),
         Level(2, "Casual", 2, (64, 64), (64, 32), 12, 60_000),
-        Level(3, "Regular", 3, (192, 192, 96), (128, 64), 30, 120_000),
-        Level(4, "Expert", 4, (256, 256, 128), (128, 64), 40, 150_000),
-        Level(5, "Master", 4, (384, 384, 192), (192, 96), 60, 200_000, worlds=24, width=5),
+        Level(3, "Regular", 3, (192, 192, 96), (128, 64), 20, 100_000),
+        Level(4, "Expert", 4, (256, 256, 128), (128, 64), 30, 150_000),
+        Level(5, "Master", 4, (256, 256, 128), (128, 64), 20, 150_000, worlds=24, parent=4),
     )
 }
 

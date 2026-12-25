@@ -273,16 +273,30 @@ class Trainer:
         torch.save(state, part)
         part.replace(self.run_dir / "state.pt")
 
+    def _load_population(self, path: Path) -> dict:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if len(state["genes"]) != self.cfg.population:
+            raise ValueError(f"{path} holds a population of {len(state['genes'])}")
+        self.play_net.load(state["play"])
+        self.setup_net.load(state["setup"])
+        self.genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
+        return state
+
+    def inherit(self, parent_dir: Path) -> bool:
+        """Start from another level's final population."""
+        path = Path(parent_dir) / "state.pt"
+        if not path.exists():
+            return False
+        self._load_population(path)
+        return True
+
     def resume(self) -> bool:
         path = self.run_dir / "state.pt"
         if not path.exists():
             return False
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        if state["level"] != self.level.number or len(state["genes"]) != self.cfg.population:
-            raise ValueError(f"{path} belongs to a different level or population size")
-        self.play_net.load(state["play"])
-        self.setup_net.load(state["setup"])
-        self.genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
+        state = self._load_population(path)
+        if state["level"] != self.level.number:
+            raise ValueError(f"{path} belongs to level {state['level']}")
         self.rng.bit_generator.state = state["rng"]
         self.generation, self.rounds = state["generation"], state["rounds"]
         self.snapshots = [
@@ -303,6 +317,11 @@ def train_level(
     trainer = Trainer(level, config, Path(runs) / f"level{level.number}", league, log)
     if resume and trainer.resume():
         log(f"resuming level {level.number} after generation {trainer.generation}")
+    elif level.parent:
+        if trainer.inherit(Path(runs) / f"level{level.parent}"):
+            log(f"level {level.number} starts from level {level.parent}'s population")
+        else:
+            log(f"level {level.number}: no level {level.parent} run to build on, starting afresh")
     path = model_path(level.number, models)
     trainer.run().save(path)
     log(f"saved {path}")

@@ -1,3 +1,5 @@
+import random
+
 import numpy as np
 import pytest
 
@@ -5,7 +7,7 @@ from shengji_bot import evaluate
 from shengji_bot.cards import name, names, parse
 from shengji_bot.cli import main, parse_format, parse_time
 from shengji_bot.engine.agent import Agent, Player
-from shengji_bot.house import SITE
+from shengji_bot.house import SITE, HouseRules
 from shengji_bot.match import ACE, Match
 from shengji_bot.model import BUNDLED
 from shengji_bot.play import Terminal
@@ -30,7 +32,9 @@ def test_match_runs_to_the_end():
             rounds += 1
             assert rounds < 500
         last = ACE + 1 if "house" in kw else ACE  # the online game goes on to no-trump
-        assert match.last == last and all(match.ranks[w] == last for w in match.winners)
+        assert match.last == last
+        # Winners start over at two, so that the match can go on.
+        assert all(match.ranks[w] < last and match.laps[w] == 1 for w in match.winners)
 
 
 def test_a_person_can_play(capsys):
@@ -60,8 +64,9 @@ def test_a_person_can_play(capsys):
 
 def test_formats():
     assert parse_format("4p2d") == (4, 2, 0) and parse_format("5p2d-ff") == (5, 2, 1)
-    for bad in ("4", "5p2d", "9p4d", "4p2d-x", "4p1d"):
-        with pytest.raises(Exception, match="decks|formats|-ff"):
+    assert parse_format("4p1d") == (4, 1, 0) and parse_format("16p16d") == (16, 16, 0)
+    for bad in ("4", "5p2d", "17p4d-ff", "4p5d", "4p0d", "3p1d", "4p2d-x"):
+        with pytest.raises(Exception, match="deck|formats|-ff"):
             parse_format(bad)
 
 
@@ -97,6 +102,51 @@ def test_tournament_and_bench_commands(capsys):
         main(["tournament", "9x"])
 
 
+def test_a_person_can_play_by_every_rule(capsys):
+    """Seat 0 steals the kitty, leads in unusual ways and ends rounds early."""
+    helper, rng, texts = Player(Agent("rules"), 0), random.Random(0), ""
+    for seed in range(60):
+        players, decks = rng.choice([(4, 2), (4, 4), (5, 2), (6, 3), (7, 2)])
+        house = HouseRules(
+            steal=True, jacks=True, kitty=rng.choice([None, 0]), reinforce="overturn",
+            rainbow=4, bombs="any", friend_cards="any", lowest=(2,), last_rank="no-trump",
+        )  # fmt: skip
+        ff = players % 2 == 1
+        game = Terminal([Agent("rules")] * (players - 1), players, decks, ff, seed, house=house)
+        game.match.ranks = [0, 3, 13, 5, 12, 7, 1][:players]
+        tables, deal = [], game.match.deal
+        game.match.deal = lambda seed, deal=deal, tables=tables: (
+            tables.append(deal(seed)) or tables[0]
+        )
+
+        def ask(prompt, tables=tables):
+            table = tables[0]
+            if prompt.startswith("Lead them"):
+                return "2"
+            if prompt.startswith("Bid"):
+                bids = table.bids() if "takes the kitty" in prompt else []
+                return " ".join([name(bids[-1][0])] * bids[-1][1]) if bids else ""
+            if table.phase == "play" and table.can_finish:
+                return "end"
+            did = helper.choose(table)[1]
+            if table.phase == "call":
+                return f"{name(did[0][0])} {did[0][1] + 1}"
+            if table.phase == "play" and not table.trick:
+                hand = table.hand(0)
+                for suit in range(5):
+                    cards = [c for c in hand if table.effective_suit(c) == suit]
+                    cards = [c for c in cards if cards.count(c) > 1]
+                    if cards and len(table.readings(cards)) > 1:
+                        return " ".join(map(name, cards))
+            return " ".join(map(name, did))
+
+        game.ask = ask
+        game.round()
+        assert tables[0].result
+        texts += capsys.readouterr().out
+    assert texts.count("Ranks:") == 60 and "took the kitty" in texts and "  2: " in texts
+
+
 def test_hints_come_from_the_adviser(capsys):
     """Not from whichever bot happens to sit in seat 1."""
     weak, strong = Agent("random"), Agent("rules")
@@ -125,16 +175,16 @@ def test_compare_command(capsys, tmp_path):
 
 def test_house_rules_that_do_not_fit_the_table():
     for args in (
-        ["compare", "rules", "random", "--every-format", "--house", "friends=3"],
-        ["tournament", "rules", "random", "--house", "kitty=7"],
-        ["train", "bot", "--generations", "1", "--house", "kitty=8"],
-        ["play", "rules", "--house", "kitty=7"],
+        ["compare", "rules", "random", "--every-format", "--house", "friends=5"],
+        ["tournament", "rules", "random", "--house", "kitty=105"],
+        ["train", "bot", "--generations", "1", "--house", "no_small=2"],
+        ["play", "rules", "--house", "step=22"],
     ):
-        with pytest.raises(SystemExit, match="friends|evenly"):
+        with pytest.raises(SystemExit, match="does not fit|points per level"):
             main(args)
-    # With fixed teams nobody names friends.
-    few = ["--rounds", "40", "--house", "friends=3"]
-    assert main(["compare", "rules", "random", *few]) == 0
+    # With fixed teams nobody names friends, and ranks start from the lowest there is.
+    for house in ("friends=5", "lowest=5/5"):
+        assert main(["compare", "rules", "random", "--rounds", "40", "--house", house]) == 0
 
 
 def test_settling_a_comparison():

@@ -7,6 +7,7 @@ cares about each, and is folded into the last layer when the member plays.
 """
 
 import torch
+
 from shengji_bot.engine.features import DIMS
 
 HEADS = 3

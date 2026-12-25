@@ -2,14 +2,15 @@
 
 import json
 from dataclasses import asdict, dataclass, replace
-from importlib import resources
 from pathlib import Path
 
 import numpy as np
+
 from shengji_bot.engine.agent import Agent
 from shengji_bot.engine.features import DIMS
 from shengji_bot.engine.net import Net
 
+BUNDLED = Path(__file__).parent / "models"
 FORMAT = 1  # bump when the features change meaning
 
 
@@ -42,9 +43,9 @@ class Level:
 LEVELS = {
     level.number: level
     for level in (
-        Level(1, "Novice", 1, (32,), (32,), 4, 20_000),
-        Level(2, "Casual", 2, (64, 64), (64, 32), 12, 60_000),
-        Level(3, "Regular", 3, (192, 192, 96), (128, 64), 20, 100_000),
+        Level(1, "Novice", 1, (32,), (32,), 2, 10_000),
+        Level(2, "Casual", 2, (64, 64), (64, 32), 4, 30_000),
+        Level(3, "Regular", 3, (192, 192, 96), (128, 64), 10, 80_000),
         Level(4, "Expert", 4, (256, 256, 128), (128, 64), 30, 150_000),
         Level(5, "Master", 4, (256, 256, 128), (128, 64), 20, 150_000, worlds=24, parent=4),
     )
@@ -111,8 +112,7 @@ class Model:
 
 
 def model_path(level: int, models: str | Path | None = None) -> Path:
-    root = Path(models) if models else Path(str(resources.files("shengji_bot"))) / "models"
-    return root / f"level{level}.npz"
+    return Path(models or BUNDLED) / f"level{level}.npz"
 
 
 def load_level(level: int, models: str | Path | None = None) -> Model:

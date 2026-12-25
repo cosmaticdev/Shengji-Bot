@@ -17,10 +17,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from shengji_bot.engine.agent import Agent, run_rounds
-from shengji_bot.engine.features import DIMS
 
 from shengji_bot import evaluate
+from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.engine.features import DIMS
 from shengji_bot.levels import Level, Model, model_path
 from shengji_bot.train.learner import PopulationNet, pick_device
 from shengji_bot.train.population import Genes, select

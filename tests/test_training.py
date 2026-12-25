@@ -1,12 +1,14 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 from shengji_bot.engine.agent import Agent
 
+import shengji_bot
 from shengji_bot import evaluate
-from shengji_bot.levels import LEVELS, Model, load_level
+from shengji_bot.levels import LEVELS, Model, load_level, model_path
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
@@ -33,6 +35,10 @@ def test_level_ladder_is_what_we_promise():
             parent = LEVELS[level.parent]
             assert (level.hidden, level.setup_hidden) == (parent.hidden, parent.setup_hidden)
     assert list(effort.values()) == sorted(effort.values())
+
+
+def test_bundled_models_live_in_the_package():
+    assert model_path(1) == Path(shengji_bot.__file__).parent / "models/level1.npz"
 
 
 def test_members_learn_independently():

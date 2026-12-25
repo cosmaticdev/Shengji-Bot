@@ -72,12 +72,12 @@ Level 6 is a long training run that is not bundled yet; `python train_levels.py 
   likely ones rather than merely possible ones.
 - It looks two of its own decisions ahead and then trusts its network, instead of playing
   every deal to the end. That is both faster and stronger.
-- Its networks are larger and train for about eight times as many rounds as levels 1-5
-  together.
+- Its networks are larger and train for more than twice as many rounds as levels 1-5 together
+  (an estimate, for the computer below).
 
 No bot can win every round. The deal decides many of them, and other players' cards are
-hidden. As a yardstick, a cheating version of level 5 that sees all hands and the kitty
-still loses 8% of its rounds against level 5's network.
+hidden. As a yardstick, a cheating version of an earlier level 5 that saw all hands and the
+kitty still lost 8% of its rounds against that level's network.
 
 ### Results
 
@@ -86,46 +86,50 @@ played twice with the sides swapped, and each side is one level.
 
 | Level | vs the level below | vs rule-based bot | Self-play rounds | Training time |
 |---|---|---|---|---|
-| 1 Novice | 84.1% (vs random play) | 31.7% | 16 thousand | seconds |
-| 2 Casual | 60.7% | 47.5% | 128 thousand | 25 s |
-| 3 Regular | 61.3% | 61.5% | 1.2 million | 5 min |
-| 4 Expert | 57.9% | 68.3% | 6.1 million | 23 min |
-| 5 Master | 57.7% | 73.5% | + 4.6 million | + 17 min |
+| 1 Novice | 86.3% (vs random play) | 39.4% | 48 thousand | 7 s |
+| 2 Casual | 64.5% | 54.4% | 384 thousand | 42 s |
+| 3 Regular | 57.4% | 62.4% | 2.4 million | 5 min |
+| 4 Expert | 56.8% | 67.8% | 15.2 million | 30 min |
+| 5 Master | 54.0% | 70.8% | + 9.1 million | + 18 min |
 
 Levels 1-4 played 10,000 rounds per pairing (within about 1 point). Level 5 is slower because
-it searches, so it played 1,000 rounds against level 4 (within about 3 points) and 400 against
-the rule-based bot (within about 5). Most of level 5's edge is the search: its network alone
-beats level 4 in 50.9% of rounds.
+it searches, so it played 3,000 rounds against level 4 (within about 2 points) and 1,000
+against the rule-based bot (within about 3). Its edge is the search: its network alone beats
+level 4 in only 50.2% of rounds.
 
 The bots also beat the rule-based bot at every other table. Level 5's network alone, without
-search, wins this share of rounds (2,000 per table, within about 2 points):
+search, wins this share of rounds (4,000 per table, within about 2 points):
 
 | Decks | 4 players | 6 players | 8 players |
 |---|---|---|---|
-| 2 | 69.8% | 65.2% | 64.5% |
-| 3 | 67.5% | 67.7% | 67.3% |
-| 4 | 70.0% | 70.3% | 68.5% |
+| 1 | 62.9% | 60.4% | 59.0% |
+| 2 | 68.9% | 63.3% | 63.7% |
+| 3 | 67.8% | 68.0% | 65.3% |
+| 4 | 69.3% | 70.1% | 68.9% |
 
 | Finding friends | 4 players | 5 players | 6 players | 7 players | 8 players |
 |---|---|---|---|---|---|
-| 2 decks | 55.5% | 56.9% | 54.1% | 54.2% | 53.8% |
-| 3 decks | 53.9% | 55.8% | 54.9% | 54.6% | 54.0% |
-| 4 decks | 56.2% | 56.9% | 54.8% | 56.0% | 54.3% |
+| 1 deck | 54.4% | 55.3% | 52.9% | 52.2% | 52.0% |
+| 2 decks | 55.9% | 55.9% | 52.9% | 53.6% | 53.4% |
+| 3 decks | 55.3% | 55.9% | 53.3% | 53.4% | 53.2% |
+| 4 decks | 55.7% | 56.3% | 53.6% | 54.6% | 52.4% |
 
 Shares are closer to half when finding friends because teams form during play, so both bots
-usually sit on both sides. A network that practised nothing else for seven minutes won only
-50.3% against one that spent the same time on every table.
+usually sit on both sides. In an earlier test, a network that practised nothing else for seven
+minutes won only 50.3% against one that spent the same time on every table.
 
-Over all tables and [house rules](#house-rules) together, the margins are smaller: level 5
-wins 52.0% of rounds against level 4, too close to call after 960 rounds.
+Larger tables get only 3% of the practice. With fixed teams the network still wins 68.0% with
+10 players and 5 decks, 66.2% with 12 and 6, and 61.7% with 16 and 8 (1,000 rounds each, within
+about 4 points). It is weaker there than the previous level 5, although that one had never
+practised them: it wins 47%, 46% and 44% of rounds against the older network.
 
-Training all five took about 45 minutes on an Apple M5 (10 cores, 16 GB). On that machine
-`shengji bench` now measures 9,900 rounds per second for level 4 and 154,000 for the
-rule-based bot.
+Over the 32 tables with 4-8 players and all [house rules](#house-rules) together, level 5 wins
+52.3% of rounds against level 4 (1,920 rounds).
 
-These levels were trained before the bots could play with one deck, more than eight players or
-the [rarer options](#rarer-options). They follow those rules correctly but have never practised
-them. [Retraining](#retraining-the-levels) fixes that.
+Training all five took 54 minutes on Windows with a Ryzen 7 9800X3D (8 cores, 32 GB) and a
+GeForce RTX 5070 Ti. On that computer `shengji bench` measures 13,000 rounds per second for
+level 4 and 145,000 for the rule-based bot. An Apple M5 (10 cores, 16 GB) manages 9,900 and
+154,000.
 
 ## Training your own
 
@@ -202,12 +206,14 @@ uv pip install -e '.[dev]' --torch-backend=auto
 | Intel Arc | automatic with `uv` | automatic with `uv` | - |
 | Apple M series | - | - | automatic, also with plain `pip` |
 
-So far this has only been run on an Apple M5; the others follow PyTorch's documentation.
+So far this has been run on an Apple M5 and on an NVIDIA card in Windows; the others follow
+PyTorch's documentation.
 
 The GPU only does the learning. Self-play runs on the CPU at the same time, so both matter.
 For one step of level 6 on an Apple M5, self-play took 1.2 s, and learning took 1.3 s on the
-GPU or 6.2 s on the CPU. A faster GPU would therefore soon be waiting for self-play; more CPU
-cores help just as much. Small networks gain less.
+GPU or 6.2 s on the CPU. A faster GPU soon waits for self-play: with a Ryzen 7 9800X3D and an
+RTX 5070 Ti, that is about 70% of level 6's training time, so more CPU cores would help most.
+Small networks gain less from a GPU.
 
 ### Weight files
 
@@ -218,9 +224,9 @@ and the number of parameters, and both are printed when a model is saved. To ren
 shengji export mybot renamed.npz --title "Dragon"
 ```
 
-`format` in the metadata is 5 for bots that have practised the rarer options, which need more
-inputs. Bots that never saw them, such as the bundled ones, are saved as format 4, so programs
-that read only that still work. `dims` has the number of inputs.
+`format` in the metadata is 5 for bots that have practised the rarer options, such as the
+bundled ones, as those options need more inputs. Bots that never saw them are saved as format
+4, so programs that read only that still work. `dims` has the number of inputs.
 
 Export for other tools as safetensors or a PyTorch file:
 

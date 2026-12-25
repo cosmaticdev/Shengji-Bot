@@ -1,2 +1,278 @@
 # Shengji-Bot
-Shengji (Level Up) card game AI, trained through reinforcement learning
+
+Bots for the card game [Shengji](https://robertying.com/shengji/rules.html) (升级, also called
+tractor or 80 points) that teach themselves to play. Populations of neural networks play
+each other, learn from the results, and evolve over generations, for as long as you let
+them. Five trained difficulty levels are included, from a novice to a card-counting master
+that plays out possible deals before it commits.
+
+- **Fast.** The rules, bots, network inference and self-play are Cython running without the
+  GIL, so every core plays at once.
+- **Correct.** Move legality is a port of
+  [rbtying/shengji](https://github.com/rbtying/shengji), tested against the original Rust
+  code on random positions.
+- **Honest.** Bots see their own hand and what is public. Tests rearrange the hidden cards
+  and check that no decision changes.
+
+## Quick start
+
+You need Python 3.11+ and a C compiler (Xcode Command Line Tools, gcc or MSVC).
+
+```bash
+git clone https://github.com/cosmaticdev/Shengji-Bot && cd Shengji-Bot
+```
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+```
+```bash
+pip install -e '.[dev]'
+```
+
+Play a match against three level 3 bots, or choose each bot:
+
+```bash
+shengji play level3
+```
+```bash
+shengji play level2 level5 level2
+```
+
+Seat 2 is your partner, seats 1 and 3 are your opponents. When it is your turn to play
+cards, type `hint` to see what the first bot would do, or pick another adviser with `--hints
+level5`.
+
+## The levels
+
+| Level | Sees | Counts cards | Networks (play) | Looks ahead |
+|---|---|---|---|---|
+| 1 Novice | own hand, current trick, trump, teams | no | 32 | no |
+| 2 Casual | + the score | no | 64-64 | no |
+| 3 Regular | + who is out of which suit; own buried cards | no | 192-192-96 | no |
+| 4 Expert | + every card played so far | **yes** | 256-256-128 | no |
+| 5 Master | same as level 4 | **yes** | 256-256-128 | **yes** |
+| 6 Grandmaster (in training) | + who played each card | **yes** | 1024-512-256 | **yes**, smarter |
+
+Levels differ in what they may know, how much they can learn, and how long they train.
+The limits are enforced where positions are encoded
+([features.pyx](shengji_bot/engine/features.pyx)) and where moves are generated
+([moves.pyx](shengji_bot/engine/moves.pyx)), so a level 3 bot cannot count cards even by
+accident.
+
+Level 5 starts from level 4's final population, trains further, and also searches. For its
+five best-looking plays it deals the unseen cards at random in 24 ways that fit what it knows
+(hand sizes, exhausted suits, cards shown in bids and failed throws), plays each deal to the
+end, and picks the play with the best average, counting the network's own estimate as four
+more deals.
+
+Level 6 is a long training run that is not bundled yet; `python train_levels.py 6` trains it
+(10 hours). It differs from level 5 in four ways:
+
+- It remembers who played each card, not just which cards are gone.
+- A second network learns to guess who holds each unseen card, so the deals it samples are
+  likely ones rather than merely possible ones.
+- It looks two of its own decisions ahead and then trusts its network, instead of playing
+  every deal to the end. That is both faster and stronger.
+- Its networks are larger and train for about eight times as many rounds as levels 1-5
+  together.
+
+No bot can win every round. The deal decides many of them, and other players' cards are
+hidden. As a yardstick, a cheating version of level 5 that sees all hands and the kitty
+still loses 8% of its rounds against level 5's network.
+
+### Results
+
+Share of rounds won by the bundled models. Every deal is played twice with the sides swapped,
+and each side is one level.
+
+| Level | vs the level below | vs rule-based bot | Self-play rounds | Training time |
+|---|---|---|---|---|
+| 1 Novice | 82.9% (vs random play) | 32.3% | 16 thousand | seconds |
+| 2 Casual | 66.1% | 49.3% | 128 thousand | 15 s |
+| 3 Regular | 59.0% | 63.4% | 800 thousand | 6 min |
+| 4 Expert | 58.5% | 69.5% | 4.6 million | 43 min |
+| 5 Master | 57.3% | 73.8% | + 3.0 million | + 14 min |
+
+Levels 1-4 played 10,000 rounds per pairing (within about 1 point). Level 5 is slower because
+it searches, so it played 1,000 rounds against level 4 (within about 3 points) and 400 against
+the rule-based bot (within about 5). Most of level 5's edge is the search: its network alone
+beats level 4 in 51.2% of rounds.
+
+Training all five took about an hour on an Apple M5 (10 cores, 16 GB). On that machine
+`shengji bench` measures 9,500 rounds per second for level 4 and 98,000 for the rule-based
+bot.
+
+## Training your own
+
+Name a bot and say when to stop. The best network of the final generation is kept as
+`shengji_bot/models/<name>.npz`, ready for every command here.
+
+```bash
+shengji train mybot --time 2h
+```
+```bash
+shengji train mybot --generations 40 --population 8
+```
+
+Limits can be a training time, a number of generations or a total number of self-play
+rounds. Training stops at whichever comes first, and the learning rate winds down towards it.
+
+| Option | Meaning |
+|---|---|
+| `--time 1h30m` | stop after this much training time |
+| `--generations N` | stop after N generations |
+| `--total-rounds N` | stop after N self-play rounds |
+| `--population N` | networks per generation (default 6) |
+| `--rounds N` | self-play rounds per generation, in steps of 4,000 (default 150,000) |
+| `--tier N` | what it may know, 1-5; 4 counts cards, 5 also remembers who played them (default 4) |
+| `--hidden 256 256 128` | layer sizes of the network that plays; `--setup-hidden` for the other |
+| `--worlds 24` | finished bot searches this many deals per play; `--width` plays compared, `--depth` own plays to look ahead |
+| `--belief-hidden 384 256` | add a network that guesses hidden cards for the search |
+| `--against level4 level5` | more opponents to practise against |
+| `--start-from RUN` | begin with the final population of another run; the new networks may be wider |
+| `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares |
+| `--device cpu` | default: CUDA or Apple GPU if there is one |
+| `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
+| `--fresh` | ignore checkpoints and start over |
+
+Every generation is saved to `runs/<name>/`, along with the best bot so far (`latest.npz`)
+and `history.jsonl`, which records fitness, evolved settings and strength against the
+rule-based bot. Stop with Ctrl-C and run the same command to continue. Limits count the whole
+run, so raising one trains a finished bot further.
+
+The levels are only recipes for this trainer. They live in
+[train_levels.py](train_levels.py), which retrains them all or just the ones you name:
+
+```bash
+python train_levels.py 1 2 3
+```
+
+### Weight files
+
+A model is one `.npz` file (NumPy arrays plus JSON metadata). Export it for other tools as
+safetensors or a PyTorch file:
+
+```bash
+shengji export level4 level4.safetensors
+```
+```bash
+shengji export level4 level4.pt
+```
+
+It holds two plain networks, `play` for cards and `setup` for bidding, burying and naming
+friends, plus `belief` for guessing hidden cards if the bot has one. Each is a stack of
+linear layers with ReLU between them, and the keys load straight into `torch.nn.Sequential`.
+The input is the byte features from [features.pyx](shengji_bot/engine/features.pyx) divided
+by 100. The first two return the expected (win, levels, points) after one action, which the
+bot weighs by the `goal` in the metadata. Search is code, not weights, so a level 5 file
+plays at full strength only with this engine.
+
+### How it works
+
+One generation:
+
+1. **Self-play.** Six networks play rounds against themselves, each other and a league: a
+   rule-based bot, past champions, and any bots you add. Levels also face the two below them.
+2. **Learning.** Each network predicts how a round will end, given what the player knows and
+   the play it is considering. It is trained on the real outcomes of its own decisions, and
+   plays whatever it rates highest, plus a little random exploration. This is deep Monte
+   Carlo control, the method behind [DouZero](https://arxiv.org/abs/2106.06135).
+3. **Tournament.** Networks are ranked in levels won per round. Every deal is played twice
+   with the sides swapped, which removes most of the luck.
+4. **Evolution.** Up to a third of the networks, the weakest, are replaced by copies of the
+   strongest with slightly mutated weights and settings: learning rate, exploration, and how
+   much to value winning, levels and points. A network is spared if its gap to the copy's
+   parent could be luck.
+
+Bidding, burying the kitty and naming friends are learned the same way by a second, smaller
+network.
+
+## Measuring strength
+
+```bash
+shengji tournament
+```
+```bash
+shengji tournament level3 level5 --rounds 2000
+```
+```bash
+shengji bench level4
+```
+
+## Using a bot in your own code
+
+```python
+from shengji_bot.cards import names
+from shengji_bot.engine.agent import Player
+from shengji_bot.engine.game import Table
+from shengji_bot.model import load_model
+
+bot = Player(load_model("level5").agent())
+table = Table(players=4, decks=2, rank=0, landlord=None, seed=1)
+while table.phase != "done":
+    if table.phase == "play" and not table.trick:
+        cards, value = bot.rank_plays(table)[0]
+        print(f"seat {table.turn} likes to lead {names(cards)} ({value:+.2f})")
+    bot.act(table)  # one bid, buried card, friend or play for the seat to act
+print(table.result)
+```
+
+`Table` validates everything, so people and other programs can use it as a referee:
+`table.is_legal(cards)`, `table.play(cards)`, `table.bids()`, and so on.
+
+## Rules
+
+The game follows [Robert Ying's rules](https://robertying.com/shengji/rules.html): 4-8 players,
+2-4 decks, fixed teams (升级) or finding friends (找朋友), no-trump bids, throws, and the kitty
+multiplier.
+
+- Bots train mostly on four players with two decks (76% of rounds), plus five players finding
+  friends and six players with three decks (12% each). Other formats work, but the bots have
+  not practised them.
+- If nobody bids, the first kitty card sets the trump; in the opening round the cards are
+  dealt again.
+- Where his implementation's default settings go beyond the rules page, the page wins: no bonus
+  level for a small defending team, attackers gain at most three levels, and a match ends by
+  defending at ace rather than at a further no-trump rank.
+
+## Project layout
+
+```
+shengji_bot/
+  engine/rules.pyx      card order, trick formats, legality (port of rbtying/shengji)
+  engine/game.pyx       a round from the first draw to the score
+  engine/moves.pyx      candidate plays
+  engine/features.pyx   what each level may see, as network inputs
+  engine/net.pyx        network inference (half precision on ARM)
+  engine/agent.pyx      decisions, look-ahead search, threaded self-play
+  train/                learner, evolution and training loop (PyTorch)
+  model.py, export.py   trained models and other weight formats
+  evaluate.py           duplicate-deal matches and Elo
+  match.py, play.py     whole matches and the terminal game
+train_levels.py         recipes for the levels; edit this to change them
+tools/oracle/           runs the original Rust rules for comparison
+```
+
+## Tests
+
+```bash
+pytest
+```
+
+The comparison with the original engine needs [Rust](https://rustup.rs) and is skipped
+otherwise. To include it, build it first:
+
+```bash
+cargo build --release --manifest-path tools/oracle/Cargo.toml
+```
+
+After editing a `.pyx` file, rebuild with `python setup.py build_ext --inplace`.
+
+## Credits
+
+- Move validation is ported from [rbtying/shengji](https://github.com/rbtying/shengji) by
+  Robert Ying (MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Rules: <https://robertying.com/shengji/rules.html>.
+- Learning method: Zha et al., [DouZero](https://arxiv.org/abs/2106.06135), 2021; Jaderberg
+  et al., [Population Based Training](https://arxiv.org/abs/1711.09846), 2017.
+
+Licensed under the [MIT License](LICENSE).

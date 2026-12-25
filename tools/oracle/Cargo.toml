@@ -1,0 +1,13 @@
+[package]
+name = "shengji-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Runs rbtying/shengji's own move validation, to cross-check the Cython port"
+
+[dependencies]
+serde_json = "1.0"
+# Robert Ying's shengji, MIT licensed: https://github.com/rbtying/shengji
+shengji-mechanics = { git = "https://github.com/rbtying/shengji", rev = "71f8d43ee1094fa17206a938ba76813b29e16b0b" }
+
+[workspace]

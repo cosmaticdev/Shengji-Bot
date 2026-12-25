@@ -1,0 +1,87 @@
+from libc.stdint cimport int8_t, uint8_t, uint64_t
+
+cdef enum:
+    NCARD = 54
+    SMALL_JOKER = 52
+    BIG_JOKER = 53
+    TRUMP = 4          # effective-suit index of the trump suit
+    NES = 5            # number of effective suits
+    MAXD = 4           # decks
+    MAXN = 8           # players
+    MAXP = 64          # cards in one play
+    MAXU = 32          # units in one play
+    MAXI = 18          # distinct cards in one effective suit
+    MAXT = 16          # longest tractor
+
+
+ctypedef struct Trump:
+    int rank                    # 0 (two) .. 12 (ace)
+    int suit                    # 0..3, or -1 for no-trump
+    int8_t es[NCARD]            # effective suit of each card
+    int8_t pos[NCARD]           # strength of each card within its effective suit
+    int8_t idx[NCARD]           # index of each card in order[es]
+    int8_t n[NES]               # number of distinct cards per effective suit
+    int8_t order[NES][MAXI]     # cards, weakest first
+    int8_t opos[NES][MAXI]      # strengths, parallel to order
+    int8_t nsucc[NES][MAXI]
+    int8_t succ[NES][MAXI][3]   # indices that extend a tractor upwards
+
+
+# `w` copies of each of `len` consecutive cards; len == 1 is a single, pair, triple...
+ctypedef struct Unit:
+    uint8_t w
+    uint8_t len
+    uint8_t c[MAXT]
+
+
+ctypedef struct Format:
+    int suit
+    int size
+    int nu
+    Unit u[MAXU]
+
+
+ctypedef struct Play:
+    uint8_t n
+    uint8_t c[MAXP]
+
+
+# One step of the "match the format as best you can" ladder.
+ctypedef struct Req:
+    uint8_t nadj
+    uint8_t alen[8]
+    uint8_t aw[8][MAXT]
+    uint8_t nt[MAXD + 1]        # nt[w]: identical groups of w cards that must be shown
+
+
+ctypedef struct ReqList:
+    int n
+    Req* r
+
+
+cdef enum:
+    CACHE_SIZE = 4096
+
+
+# Private to one thread, so look-ups need neither a lock nor the GIL.
+ctypedef struct Cache:
+    uint64_t key[CACHE_SIZE]
+    ReqList* val[CACHE_SIZE]
+    int used
+
+
+cdef Cache* cache_new() noexcept nogil
+cdef void cache_free(Cache* c) noexcept nogil
+cdef void trump_init(Trump* T, int rank, int suit) noexcept nogil
+cdef int card_points(int c) noexcept nogil
+cdef int suit_counts(Trump* T, uint8_t* hand, int es, int8_t* cnt) noexcept nogil
+cdef void play_counts(Play* p, uint8_t* out) noexcept nogil
+cdef int decompose(Trump* T, int es, int8_t* cnt, Format* f) noexcept nogil
+cdef int format_from_play(Trump* T, Play* p, Format* f) noexcept nogil
+cdef ReqList* requirements(Cache* cache, Format* f) noexcept nogil
+cdef bint can_match(Trump* T, int es, int8_t* cnt, Req* r) noexcept nogil
+cdef Req* binding_req(Cache* cache, Trump* T, int es, int8_t* cnt, Format* f) noexcept nogil
+cdef bint is_legal_follow(Cache* cache, Trump* T, uint8_t* hand, Format* f, Play* p) noexcept nogil
+cdef bint is_legal_lead(Trump* T, uint8_t* hand, Play* p) noexcept nogil
+cdef bint beats(Trump* T, Format* f, Format* win, Play* p, Format* out) noexcept nogil
+cdef bint unit_beatable(Trump* T, int es, int8_t* cnt, Unit* u) noexcept nogil

@@ -1,0 +1,446 @@
+"""The training loop.
+
+Each generation:
+  1. self-play: members play each other, themselves and a league of fixed opponents;
+  2. learning: every member regresses the outcome of its own decisions (deep Monte
+     Carlo control: act greedily on the value estimate, explore a little, repeat);
+  3. a tournament on duplicate deals measures fitness in levels per round;
+  4. evolution: the weakest members are replaced by mutated copies of the strongest.
+"""
+
+import json
+import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from shengji_bot import evaluate
+from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.engine.features import DIMS
+from shengji_bot.model import Model
+from shengji_bot.train.learner import BeliefNet, PopulationNet, pick_device
+from shengji_bot.train.population import Genes, select
+
+PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
+
+
+@dataclass(frozen=True)
+class Spec:
+    """The bot to train: what it may know, the size of its networks, and its search.
+
+    `tier`, `worlds`, `width` and `depth` are explained in shengji_bot/model.py.
+    """
+
+    name: str
+    tier: int = 4
+    hidden: tuple[int, ...] = (256, 256, 128)
+    setup_hidden: tuple[int, ...] = (128, 64)
+    worlds: int = 0
+    width: int = 5
+    depth: int = 0
+    belief_hidden: tuple[int, ...] = ()  # a network that guesses hidden cards for search
+
+
+@dataclass(frozen=True)
+class Stop:
+    """When training is done: at whichever limit comes first.
+
+    Limits cover the whole run, including earlier sittings, so raising one continues it.
+    """
+
+    generations: int | None = None
+    seconds: float | None = None
+    rounds: int | None = None  # self-play rounds over the whole population
+
+    def __post_init__(self):
+        if not any((self.generations, self.seconds, self.rounds)):
+            raise ValueError("give a number of generations, seconds or rounds to stop at")
+
+    def progress(self, generations: int, seconds: float, rounds: int) -> float:
+        """Share of the way to the nearest limit; 1 or more means stop."""
+        done = (generations, seconds, rounds)
+        limits = (self.generations, self.seconds, self.rounds)
+        return max(d / limit for d, limit in zip(done, limits, strict=True) if limit)
+
+
+@dataclass
+class Config:
+    population: int = 6
+    rounds: int = 150_000  # self-play rounds per generation, over the whole population
+    batch: int = 1024  # decisions per member and step
+    reuse: float = 2.0  # times each recorded decision is learnt from, on average
+    chunk: int = 100  # self-play rounds per task
+    pulse: int = 4_000  # rounds between weight updates sent to self-play
+    league_share: float = 0.2  # rounds against fixed opponents
+    mirror_share: float = 0.4  # rounds of a member against itself
+    snapshots: int = 4  # own past champions kept in the league
+    eval_rounds: int = 1_500  # tournament rounds per member and generation
+    share_data: bool = False  # members also learn from each other's decisions
+    belief_lr: float = 1e-3
+    noise: float = 0.02  # weight mutation, relative to each layer's spread
+    formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
+    device: str = "auto"
+    seed: int = 0
+    threads: int = 0  # 0: one per CPU core
+
+
+say = partial(print, flush=True)
+
+
+class CheckpointError(ValueError):
+    """A saved run does not fit the requested settings."""
+
+
+class Trainer:
+    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), log=say):
+        self.spec, self.cfg, self.stop, self.log = spec, config, stop, log
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.device = pick_device(config.device)
+        self.rng = np.random.default_rng(config.seed)
+        torch.manual_seed(config.seed)
+        members = config.population
+        self.play_net = PopulationNet(members, PLAY_DIM, spec.hidden, self.device)
+        self.setup_net = PopulationNet(members, DIMS["setup"], spec.setup_hidden, self.device)
+        self.belief = None
+        if spec.belief_hidden:
+            self.belief = BeliefNet(1, DIMS["play_state"], spec.belief_hidden, self.device)
+        self.genes = [Genes.random(self.rng) for _ in range(members)]
+        self.fixed = [Agent("rules"), *league]  # opponents that never change
+        self.snapshots: list[Model] = []
+        self.generation = 0
+        self.rounds = 0
+        self.seconds = 0.0  # spent in finished generations
+        self.fitness = np.zeros(members)
+
+    # -- agents --
+
+    def models(self, averaged: bool) -> list[Model]:
+        nets = zip(self.play_net.export(averaged), self.setup_net.export(averaged), strict=True)
+        s = self.spec
+        belief = self.belief.export(averaged)[0] if self.belief and averaged else []
+        return [
+            Model(
+                s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
+            )
+            for (play, setup), genes in zip(nets, self.genes, strict=True)
+        ]
+
+    # -- self-play --
+
+    def lineups(self, n: int, players: np.ndarray, opponents: int) -> np.ndarray:
+        """Agents 0..population-1 are learners; the league follows."""
+        size = self.cfg.population
+        me = (np.arange(n) + self.rng.integers(size)) % size
+        roll = self.rng.random(n)
+        them = self.rng.integers(0, size, n)
+        them = np.where(roll < self.cfg.mirror_share, me, them)
+        outside = roll > 1 - self.cfg.league_share
+        them = np.where(outside, size + self.rng.integers(0, opponents, n), them)
+        swap = self.rng.random(n) < 0.5
+        odd = np.arange(8) % 2 == 1
+        return np.where(odd ^ swap[:, None], them[:, None], me[:, None]).astype(np.int32)
+
+    def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
+        games = evaluate.sample_games(self.rng, rounds, self.cfg.formats)
+        seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
+        seed = int(self.rng.integers(2**62))
+        step = self.cfg.chunk
+        deals = 8 * step if self.belief else 0
+        return [
+            pool.submit(
+                run_rounds, agents, games[i : i + step], seats[i : i + step], seed + i,
+                step * 130, step * 40, deals,
+            )
+            for i in range(0, rounds, step)
+        ]  # fmt: skip
+
+    # -- learning --
+
+    def learn(self, net: PopulationNet, parts, decay: float) -> float:
+        """Regress outcomes on a balanced sample of every member's own decisions."""
+        x, y, slot = (np.concatenate(p) for p in zip(*parts, strict=True))
+        size, batch = self.cfg.population, self.cfg.batch
+        if self.cfg.share_data:
+            own = [np.arange(len(slot))] * size
+        else:
+            own = [np.flatnonzero(slot == m) for m in range(size)]
+        fewest = min(map(len, own))
+        if fewest == 0:
+            return float("nan")
+        x = torch.from_numpy(x).to(self.device)
+        y = torch.from_numpy(y).to(self.device)
+        lr = torch.tensor([float(g.lr * decay) for g in self.genes], dtype=torch.float32)
+        lr = lr.to(self.device)
+        steps = max(1, round(sum(map(len, own)) / size * self.cfg.reuse / batch))
+        need = steps * batch
+        picks = []
+        for index in own:
+            laps = -(-need // len(index))
+            picks.append(np.concatenate([self.rng.permutation(index) for _ in range(laps)])[:need])
+        picks = torch.from_numpy(np.stack(picks)).to(self.device)
+        total = torch.zeros(size, device=self.device)
+        for i in range(0, need, batch):
+            at = picks[:, i : i + batch]
+            total += net.step(x[at], y[at], lr)
+        return float(total.mean() / steps)
+
+    def learn_belief(self, deals: list[np.ndarray], decay: float) -> float:
+        """Show the belief network where the unseen cards really were."""
+        rows = torch.from_numpy(np.concatenate(deals)).to(self.device)
+        batches = rows[torch.randperm(len(rows), device=self.device)].split(self.cfg.batch)
+        lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32, device=self.device)
+        x, y = DIMS["play_state"], slice(DIMS["play_state"], None)
+        losses = [self.belief.step(b[None, :, :x], b[None, :, y], lr) for b in batches]
+        return float(torch.stack(losses).mean())
+
+    # -- evolution --
+
+    def tournament(self, agents: list[Agent], pool):
+        """Mean levels per round of each member against everyone else."""
+        size = self.cfg.population
+        pairs = self.cfg.eval_rounds * size // 2
+        games = evaluate.sample_games(self.rng, pairs, self.cfg.formats)
+        a = np.arange(pairs) % size
+        # Meet every other agent equally often.
+        b = (a + 1 + (np.arange(pairs) // size) % (len(agents) - 1)) % len(agents)
+        games = np.repeat(games, 2, axis=0)
+        first = np.zeros((2 * pairs, 8), bool)
+        first[0::2, 0::2] = first[1::2, 1::2] = True
+        seats = np.where(first, np.repeat(a, 2)[:, None], np.repeat(b, 2)[:, None])
+        out, _ = evaluate.play(agents, games, seats, int(self.rng.integers(2**62)), pool)
+        u, _ = evaluate.side_scores(out, games, first)
+        u = u.reshape(-1, 2).mean(1)
+        scores = [np.concatenate([u[a == m], -u[b == m]]) for m in range(size)]
+        fitness = np.array([s.mean() for s in scores])
+        error = float(np.mean([s.std() / np.sqrt(len(s)) for s in scores]))
+        return fitness, error
+
+    def evolve(self, error: float) -> list[tuple[int, int]]:
+        pairs = select(self.fitness, error, self.rng)
+        for loser, parent in pairs:
+            for net in (self.play_net, self.setup_net):
+                net.copy_member(parent, loser, self.cfg.noise)
+            self.genes[loser] = self.genes[parent].mutate(self.rng)
+        return pairs
+
+    # -- main loop --
+
+    def run(self) -> Model:
+        workers = self.cfg.threads or evaluate.threads()
+        if self.generation == 0:
+            (self.run_dir / "history.jsonl").unlink(missing_ok=True)
+        with ThreadPoolExecutor(workers) as pool:
+            while self.progress() < 1:
+                self.one_generation(pool)
+                self.save()
+            return self.champion(pool)
+
+    def progress(self, rounds: int = 0, seconds: float = 0) -> float:
+        """How far training is, counting work done since the last generation ended."""
+        return self.stop.progress(self.generation, self.seconds + seconds, self.rounds + rounds)
+
+    def one_generation(self, pool) -> None:
+        start, size, before = time.monotonic(), self.cfg.population, self.progress()
+        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
+        pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
+        losses, guesses, waiting, played = [], [], None, 0
+        while True:
+            # Play the next pulse with current weights while learning from the last one.
+            now = self.progress(played * self.cfg.pulse, time.monotonic() - start)
+            more = played < pulses and (now < 1 or not played)
+            if more:
+                learners = [
+                    m.agent(eps=g.eps, slot=i, search=False)
+                    for i, (m, g) in enumerate(zip(self.models(False), self.genes, strict=True))
+                ]
+                upcoming = self.self_play(self.cfg.pulse, learners + league, pool)
+            if waiting:
+                results = [f.result() for f in waiting]
+                if self.stop.generations:
+                    now = max(now, (self.generation + played / pulses) / self.stop.generations)
+                decay = 0.1 + 0.45 * (1 + np.cos(np.pi * min(1, now)))
+                losses.append(self.learn(self.play_net, [r[2] for r in results], decay))
+                self.learn(self.setup_net, [r[3] for r in results], decay)
+                if self.belief:
+                    guesses.append(self.learn_belief([r[4] for r in results], decay))
+            if not more:
+                break
+            waiting = upcoming
+            played += 1
+        self.rounds += played * self.cfg.pulse
+
+        models = self.models(True)
+        self.fitness, error = self.tournament(
+            [m.agent(search=False) for m in models] + league, pool
+        )
+        best = int(np.argmax(self.fitness))
+        rules = evaluate.compare(
+            models[best].agent(search=False), self.fixed[0], 2_000, seed=1, pool=pool
+        )
+        champion_genes = self.genes[best].dump()
+        self.generation += 1
+        seconds = time.monotonic() - start
+        self.seconds += seconds
+        models[best].info = self.info(best)
+        models[best].save(self.run_dir / "latest.npz")
+        after = self.progress()
+        # Past champions join the league at evenly spaced points of the run.
+        slots = 2 * self.cfg.snapshots
+        if int(after * slots) > int(before * slots):
+            self.snapshots = [*self.snapshots, models[best]][-self.cfg.snapshots :]
+        replaced = self.evolve(error) if after < 1 else []
+        entry = {
+            "generation": self.generation,
+            "rounds": self.rounds,
+            "loss": round(losses[-1], 4),
+            "belief": round(guesses[-1], 4) if guesses else None,  # nats per unseen card
+            "fitness": [round(float(f), 3) for f in self.fitness],
+            "error": round(error, 3),
+            "best": best,
+            "genes": champion_genes,
+            "replaced": replaced,
+            "vs_rules": {"levels": round(float(rules.levels), 3),
+                         "win_rate": round(float(rules.win_rate), 3)},
+            "seconds": round(seconds, 1),
+        }  # fmt: skip
+        with (self.run_dir / "history.jsonl").open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+        self.log(
+            f"{self.spec.name} gen {self.generation:3d} ({min(after, 1):4.0%})"
+            f"  loss {entry['loss']:.3f}"
+            f"  fitness {self.fitness.min():+.2f}..{self.fitness.max():+.2f}"
+            f"  vs rules {rules.levels:+.2f} ({rules.win_rate:.0%})"
+            f"  replaced {len(replaced)}/{size}  {entry['seconds']:.0f}s"
+        )
+
+    def champion(self, pool) -> Model:
+        """The best member after a longer final tournament."""
+        models = self.models(True)
+        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
+        rounds, self.cfg.eval_rounds = self.cfg.eval_rounds, 3 * self.cfg.eval_rounds
+        self.fitness, _ = self.tournament([m.agent(search=False) for m in models] + league, pool)
+        self.cfg.eval_rounds = rounds
+        best = int(np.argmax(self.fitness))
+        model = models[best]
+        model.info = self.info(best)
+        return model
+
+    def info(self, member: int) -> dict:
+        return {
+            "generations": self.generation,
+            "rounds": self.rounds,
+            "seconds": round(self.seconds),
+            "population": self.cfg.population,
+            "genes": self.genes[member].dump(),
+            "seed": self.cfg.seed,
+        }
+
+    # -- checkpoints --
+
+    def save(self) -> None:
+        """Everything needed to resume, written atomically after each generation."""
+        state = {
+            "spec": asdict(self.spec),
+            "generation": self.generation,
+            "rounds": self.rounds,
+            "seconds": self.seconds,
+            "play": self.play_net.state(),
+            "setup": self.setup_net.state(),
+            "belief": self.belief.state() if self.belief else None,
+            "genes": [g.dump() for g in self.genes],
+            "rng": self.rng.bit_generator.state,
+            "snapshots": len(self.snapshots),
+        }
+        for i, m in enumerate(self.snapshots):
+            m.save(self.run_dir / f"snapshot{i}.npz")
+        part = self.run_dir / "state.pt.part"
+        torch.save(state, part)
+        part.replace(self.run_dir / "state.pt")
+
+    def _load_population(self, path: Path, grow: bool = False) -> dict:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        size, saved = self.cfg.population, state["spec"]
+        if len(state["genes"]) != size and not grow:
+            raise CheckpointError(
+                f"{path} holds a population of {len(state['genes'])}, not {size}:"
+                " pass a matching --population, or start over with --fresh"
+            )
+        fits = self.spec.tier >= saved["tier"] if grow else self.spec.tier == saved["tier"]
+        for key in ("hidden", "setup_hidden", "belief_hidden"):
+            mine, old = getattr(self.spec, key), saved[key]
+            if grow and key == "belief_hidden" and not old:
+                continue
+            fits &= (
+                len(mine) == len(old) and all(m >= o for m, o in zip(mine, old, strict=True))
+                if grow
+                else tuple(mine) == tuple(old)
+            )
+        if not fits:
+            shape = f"tier {saved['tier']}, layers {saved['hidden']}, {saved['setup_hidden']}"
+            advice = "a new run may only be larger" if grow else "use another name, or --fresh"
+            raise CheckpointError(f"{path} has {shape}; {advice}")
+        self.play_net.load(state["play"], grow)
+        self.setup_net.load(state["setup"], grow)
+        if self.belief and state.get("belief"):
+            self.belief.load(state["belief"], grow)
+        genes = [Genes(g["lr"], g["eps"], tuple(g["goal"])) for g in state["genes"]]
+        self.genes = [replace(genes[i % len(genes)]) for i in range(size)]
+        return state
+
+    def inherit(self, parent_dir: Path) -> None:
+        """Start from another run's final population, whose networks may be narrower."""
+        path = Path(parent_dir) / "state.pt"
+        if not path.exists():
+            raise CheckpointError(f"no run to start from at {path}")
+        self._load_population(path, grow=True)
+
+    def resume(self) -> bool:
+        path = self.run_dir / "state.pt"
+        if not path.exists():
+            return False
+        state = self._load_population(path)
+        self.rng.bit_generator.state = state["rng"]
+        self.generation, self.rounds = state["generation"], state["rounds"]
+        self.seconds = state["seconds"]
+        self.snapshots = [
+            Model.load(self.run_dir / f"snapshot{i}.npz") for i in range(state["snapshots"])
+        ]
+        return True
+
+
+def train(
+    spec: Spec,
+    config: Config,
+    stop: Stop,
+    out: Path,
+    *,
+    runs: Path = Path("runs"),
+    league: Sequence[Model] = (),
+    start_from: str | None = None,
+    fresh: bool = False,
+    log=say,
+) -> Model:
+    """Train until `stop`, keep the champion in `out`, and return it.
+
+    A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
+    can start from the final population of another one with networks no wider.
+    """
+    opponents = [m.agent(search=False) for m in league]
+    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, log)
+    if not fresh and trainer.resume():
+        log(f"{spec.name}: continuing after generation {trainer.generation}")
+        if trainer.progress() >= 1:
+            log(f"{spec.name}: already trained this far; raise the limit to train further")
+    elif start_from:
+        trainer.inherit(Path(runs) / start_from)
+        log(f"{spec.name}: starting from the population of {start_from}")
+    model = trainer.run()
+    model.save(out)
+    log(f"saved {out}")
+    return model

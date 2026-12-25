@@ -43,6 +43,97 @@ cdef extern from *:
     typedef real loose __attribute__((vector_size(WIDTH), aligned(sizeof(real)), may_alias));
     #endif
 
+    #ifdef HALF_WEIGHTS
+    #include <immintrin.h>
+      #ifdef __AVX512F__
+        #define LANES_PER 16
+        #define F32 __m512
+        #define LOAD _mm512_loadu_ps
+        #define STORE _mm512_storeu_ps
+        #define SPLAT _mm512_set1_ps
+        #define MUL _mm512_mul_ps
+        #define ADD _mm512_add_ps
+        #define MULADD _mm512_fmadd_ps
+        #define WIDEN(p) _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(p)))
+        #define MANY(DO) DO(0) DO(1) DO(2) DO(3) DO(4) DO(5) DO(6) DO(7) \\
+                         DO(8) DO(9) DO(10) DO(11) DO(12) DO(13) DO(14) DO(15)
+        #define MANY_SUMS 16
+      #else
+        #define LANES_PER 8
+        #define F32 __m256
+        #define LOAD _mm256_loadu_ps
+        #define STORE _mm256_storeu_ps
+        #define SPLAT _mm256_set1_ps
+        #define MUL _mm256_mul_ps
+        #define ADD _mm256_add_ps
+        #define MULADD _mm256_fmadd_ps
+        #define WIDEN(p) _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p)))
+        #define MANY(DO) DO(0) DO(1) DO(2) DO(3)
+        #define MANY_SUMS 4
+      #endif
+    #define ONCE(DO) DO(0)
+
+    /* MSVC keeps arrays of vectors in memory, so every running sum is a variable. */
+    #define BEGIN(j) F32 s##j = LOAD(start + from + j * LANES_PER);
+    #define EIGHT(j) { \\
+        const int at = from + j * LANES_PER; \\
+        F32 t = MUL(v0, WIDEN(r[0] + at)); \\
+        t = MULADD(v1, WIDEN(r[1] + at), t); t = MULADD(v2, WIDEN(r[2] + at), t); \\
+        t = MULADD(v3, WIDEN(r[3] + at), t); t = MULADD(v4, WIDEN(r[4] + at), t); \\
+        t = MULADD(v5, WIDEN(r[5] + at), t); t = MULADD(v6, WIDEN(r[6] + at), t); \\
+        t = MULADD(v7, WIDEN(r[7] + at), t); \\
+        s##j = ADD(s##j, t); }
+    #define SINGLE(j) s##j = MULADD(p, WIDEN(row + j * LANES_PER), s##j);
+    #define FINISH(j) STORE(y + from + j * LANES_PER, s##j);
+
+    /* Columns from `from`, as many tiles of SUMS vectors as fit. Returns where it stopped. */
+    #define TILES(NAME, SUMS, EACH) \\
+    static int NAME(real* y, const real* start, const stored* const* rows, const real* v, \\
+                    int n, int from, int h) { \\
+        for (; from + SUMS * LANES_PER <= h; from += SUMS * LANES_PER) { \\
+            int k = 0; \\
+            EACH(BEGIN) \\
+            for (; k + 8 <= n; k += 8) { \\
+                const stored* const* r = rows + k; \\
+                const F32 v0 = SPLAT(v[k]), v1 = SPLAT(v[k + 1]), v2 = SPLAT(v[k + 2]); \\
+                const F32 v3 = SPLAT(v[k + 3]), v4 = SPLAT(v[k + 4]), v5 = SPLAT(v[k + 5]); \\
+                const F32 v6 = SPLAT(v[k + 6]), v7 = SPLAT(v[k + 7]); \\
+                EACH(EIGHT) \\
+            } \\
+            for (; k < n; k++) { \\
+                const stored* row = rows[k] + from; \\
+                const F32 p = SPLAT(v[k]); \\
+                EACH(SINGLE) \\
+            } \\
+            EACH(FINISH) \\
+        } \\
+        return from; \\
+    }
+    TILES(wide_tiles, MANY_SUMS, MANY)
+    TILES(single_tiles, 1, ONCE)
+
+    /* y = start + sum of v[k] * rows[k]. */
+    static void add_rows(real* y, const real* start, const stored* const* rows, const real* v,
+                         int n, int h) {
+        single_tiles(y, start, rows, v, n, wide_tiles(y, start, rows, v, n, 0, PADDED(h)),
+                     PADDED(h));
+    }
+
+    static void store_weights(stored* to, const float* from, int n) {
+        int i, j;
+        for (i = 0; i < n; i += 8) {
+            float eight[8] = {0};
+            for (j = 0; j < 8 && i + j < n; j++) eight[j] = from[i + j];
+            _mm_storeu_si128((__m128i*)(to + i), _mm256_cvtps_ph(_mm256_loadu_ps(eight), 0));
+        }
+    }
+    #else
+
+    static void store_weights(stored* to, const float* from, int n) {
+        int i;
+        for (i = 0; i < n; i++) to[i] = from[i];
+    }
+
     /* y += sum of v[k] * rows[k] for columns from `from`. Eight rows at a time, so that y is
        loaded and stored less often. */
     static void rest(real* restrict y, const real* const* rows, const real* restrict v,
@@ -102,6 +193,7 @@ cdef extern from *:
         if (y != start) memcpy(y + from, start + from, (h - from) * sizeof(real));
         rest(y, rows, v, n, from, h);
     }
+    #endif  /* HALF_WEIGHTS */
 
     /* LANES[m] lists the bits set in m, COUNT[m] says how many there are. */
     static uint16_t LANES[256][8];
@@ -155,8 +247,9 @@ cdef extern from *:
         return k;
     }
     """
-    void add_rows(real* y, const real* start, const real** rows, const real* v, int n,
+    void add_rows(real* y, const real* start, const stored** rows, const real* v, int n,
                   int h) noexcept nogil
+    void store_weights(stored* to, const float* source, int n) nogil
     void fill_tables()
     int list_active(const real* x, int start, int to, uint16_t* index) noexcept nogil
     int list_nonzero(const uint8_t* x, int n, uint16_t* index) noexcept nogil
@@ -171,14 +264,14 @@ cdef void net_input(CNet* net, uint8_t* x, int offset, int n, const real* start,
     `start` is NULL for the biases.
     """
     cdef uint16_t index[MAXX + 8]
-    cdef const real* rows[MAXX]
+    cdef const stored* rows[MAXX]
     cdef real v[MAXX]
     cdef const real* first = net.b[0]
     cdef int k, m = list_nonzero(x, n, index), h = net.size[1]
     if start != NULL:
         first = start
     for k in range(m):
-        rows[k] = net.w[0] + <size_t>(offset + index[k]) * h
+        rows[k] = net.w[0] + <size_t>(offset + index[k]) * PADDED(h)
         v[k] = x[index[k]] * <float>(1.0 / ONE)
     add_rows(acc, first, rows, v, m, h)
 
@@ -190,7 +283,7 @@ cdef void net_finish(CNet* net, real* acc, int n, float* out) noexcept nogil:
     """
     cdef real buf[2][BATCH][MAXH]
     cdef uint16_t index[MAXH + 8]
-    cdef const real* rows[MAXH]
+    cdef const stored* rows[MAXH]
     cdef real v[MAXH]
     cdef real* src
     cdef real* dst
@@ -199,8 +292,8 @@ cdef void net_finish(CNet* net, real* acc, int n, float* out) noexcept nogil:
         inputs = net.size[l]
         h = net.size[l + 1]
         piece = inputs
-        if inputs * h * <int>sizeof(real) > CACHED:
-            piece = max(8, PIECE // (h * <int>sizeof(real)))
+        if inputs * h * <int>sizeof(stored) > CACHED:
+            piece = max(8, PIECE // (h * <int>sizeof(stored)))
         at = 0
         while at < inputs:
             end = min(inputs, at + piece)
@@ -209,7 +302,7 @@ cdef void net_finish(CNet* net, real* acc, int n, float* out) noexcept nogil:
                 dst = buf[l & 1][m]
                 active = list_active(src, at, end, index)
                 for k in range(active):
-                    rows[k] = net.w[l] + <size_t>index[k] * h
+                    rows[k] = net.w[l] + <size_t>index[k] * PADDED(h)
                     v[k] = src[index[k]]
                 add_rows(dst, net.b[l] if at == 0 else dst, rows, v, active, h)
             at = end
@@ -227,7 +320,7 @@ cdef class Net:
         cdef const float[:, ::1] w
         cdef const float[::1] b
         cdef int l
-        cdef Py_ssize_t i, j
+        cdef Py_ssize_t i, j, width
         if not 2 <= len(layers) <= MAXL:
             raise ValueError("unsupported number of layers")
         self.c.nl = len(layers)
@@ -241,13 +334,13 @@ cdef class Net:
                 raise ValueError("layers do not connect")
             self.c.size[l] = w.shape[0]
             self.c.size[l + 1] = w.shape[1]
-            self.c.w[l] = <real*>calloc(w.shape[0] * w.shape[1], sizeof(real))
-            self.c.b[l] = <real*>calloc(w.shape[1], sizeof(real))
+            width = PADDED(<int>w.shape[1])
+            self.c.w[l] = <stored*>calloc(w.shape[0] * width, sizeof(stored))
+            self.c.b[l] = <real*>calloc(width, sizeof(real))
             if self.c.w[l] == NULL or self.c.b[l] == NULL:
                 raise MemoryError
             for i in range(w.shape[0]):
-                for j in range(w.shape[1]):
-                    self.c.w[l][i * w.shape[1] + j] = w[i, j]
+                store_weights(self.c.w[l] + i * width, &w[i, 0], <int>w.shape[1])
             for j in range(w.shape[1]):
                 self.c.b[l][j] = b[j]
 

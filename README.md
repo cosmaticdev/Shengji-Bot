@@ -400,7 +400,7 @@ shengji_bot/
   house.py              house rules
   engine/moves.pyx      candidate plays
   engine/features.pyx   what each level may see, as network inputs
-  engine/net.pyx        network inference (half precision on ARM)
+  engine/net.pyx        network inference (weights in half precision)
   engine/agent.pyx      decisions, look-ahead search, threaded self-play
   train/                learner, evolution and training loop (PyTorch)
   model.py, export.py   trained models and other weight formats

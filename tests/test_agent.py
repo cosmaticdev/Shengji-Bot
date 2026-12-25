@@ -77,9 +77,11 @@ def reshuffled(table, rng):
     return table.with_hidden(hands, kitty), swaps
 
 
-def test_net_matches_numpy():
+# Wide layers go through the vector code, in tiles whose sizes depend on the CPU.
+@pytest.mark.parametrize("hidden", [(20, 10), (256, 128), (1024, 512), (417, 97)])
+def test_net_matches_numpy(hidden):
     rng = np.random.default_rng(3)
-    sizes = [50, 20, 10, 3]
+    sizes = [50, *hidden, 3]
     layers = [
         (rng.normal(size=(a, b)).astype(np.float32), rng.normal(size=b).astype(np.float32))
         for a, b in zip(sizes, sizes[1:], strict=False)

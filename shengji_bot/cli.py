@@ -11,6 +11,7 @@ import numpy as np
 
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.engine.game import check_house
 from shengji_bot.house import HouseRules
 from shengji_bot.model import BUNDLED, available, load_model
 
@@ -81,6 +82,7 @@ def cmd_train(args) -> int:
     config.house = args.house
     if args.format:
         config.formats = {f: 1.0 for f in args.format}
+    check_tables(config.house, config.formats)
     stop = Stop(args.generations, args.time, args.total_rounds)
     league = [load_model(n, args.models) for n in args.against]
     out = (args.models or BUNDLED) / f"{args.name}.npz"
@@ -117,6 +119,15 @@ def entrant(name: str, models) -> Agent:
 HOUSE_HELP = "page, site or mixed; or changes to them such as site,friends=2,power"
 
 
+def check_tables(house, formats) -> None:
+    """Exit with a message if the house rules do not fit one of the tables."""
+    for key in formats if house != "mixed" else ():
+        try:
+            check_house(house, *key)
+        except ValueError as error:
+            sys.exit(f"--house does not fit {format_name(key)}: {error}; see --format")
+
+
 def format_name(key: tuple[int, int, int]) -> str:
     return f"{key[0]}p{key[1]}d{'-ff' if key[2] else ''}"
 
@@ -129,6 +140,7 @@ def cmd_compare(args) -> int:
         else:
             agents.append(load_model(name, args.models).agent(search=not args.no_search))
     formats = evaluate.EVERY if args.every_format else dict.fromkeys(args.format, 1.0)
+    check_tables(args.house, formats)
 
     def progress(v):
         if sys.stderr.isatty():
@@ -168,6 +180,7 @@ def cmd_tournament(args) -> int:
     names = args.players or ["random", "rules", *available(args.models)]
     agents = [entrant(n, args.models) for n in names]
     formats = {args.format: 1.0}
+    check_tables(args.house, formats)
     n, w = len(names), max(7, *map(len, names))
     wins = np.full((n, n), 0.5)
     with ThreadPoolExecutor(evaluate.threads()) as pool:

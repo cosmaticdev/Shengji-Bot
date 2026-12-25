@@ -123,6 +123,20 @@ def test_compare_command(capsys, tmp_path):
         main(["compare", files[0], "missing.npz"])
 
 
+def test_house_rules_that_do_not_fit_the_table():
+    for args in (
+        ["compare", "rules", "random", "--every-format", "--house", "friends=3"],
+        ["tournament", "rules", "random", "--house", "kitty=7"],
+        ["train", "bot", "--generations", "1", "--house", "kitty=8"],
+        ["play", "rules", "--house", "kitty=7"],
+    ):
+        with pytest.raises(SystemExit, match="friends|evenly"):
+            main(args)
+    # With fixed teams nobody names friends.
+    few = ["--rounds", "40", "--house", "friends=3"]
+    assert main(["compare", "rules", "random", *few]) == 0
+
+
 def test_settling_a_comparison():
     weak, strong = Agent("random"), Agent("rules")
     quick = evaluate.settle(weak, strong, rounds=100_000)

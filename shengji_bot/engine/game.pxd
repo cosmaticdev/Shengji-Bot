@@ -104,7 +104,7 @@ cdef int attack_points(Round* R) noexcept nogil
 cdef int level_delta(int points, int decks, bint uncapped) noexcept nogil
 
 
-cdef int read_house(House* H, row, int players, int decks) except -1
+cdef int read_house(House* H, row, int players, int decks, bint ff) except -1
 
 
 cdef class Table:

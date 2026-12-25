@@ -59,7 +59,8 @@ class HouseRules:
             base, changes = "page", [base, *changes]
         known, values = {f.name: f.type for f in fields(cls)}, {}
         for change in changes:
-            name, _, value = change.strip().replace("-", "_", 1).partition("=")
+            name, _, value = change.strip().partition("=")
+            name = name.replace("-", "_")
             if name not in known:
                 raise ValueError(f"no house rule {name!r}; there are {', '.join(known)}")
             if known[name] is bool:

@@ -480,12 +480,18 @@ def levels_for(int attack_points, int decks, bint uncapped=False):
     return level_delta(attack_points, decks, uncapped)
 
 
-cdef int read_house(House* H, row, int players, int decks) except -1:
+def check_house(house, int players, int decks, bint finding_friends):
+    """Raise ValueError unless these house rules fit this table."""
+    cdef House H
+    read_house(&H, house.row(), players, decks, finding_friends)
+
+
+cdef int read_house(House* H, row, int players, int decks, bint ff) except -1:
     """Check and store HouseRules.row()."""
     cdef int kitty
     f, kitty, H.power, H.throw_penalty, H.bonus, H.uncapped, H.single_join, H.first_bidder, *rest = row
     H.bidding, H.joker_bids, H.reinforce, H.kitty_bid, H.friend_cards = rest
-    if not 0 <= f <= min(MAXF, players - 2):
+    if ff and not 0 <= f <= min(MAXF, players - 2):
         raise ValueError(f"name 1 to {min(MAXF, players - 2)} friends at this table")
     if kitty and not (0 < kitty <= MAXK and (NCARD * decks - kitty) % players == 0):
         raise ValueError(f"a kitty of {kitty} cards does not deal evenly, or is over {MAXK}")
@@ -521,7 +527,7 @@ cdef class Table:
             raise ValueError("landlord must be a seat")
         self.g.s = secrets.randbits(63) if seed is None else seed & (2**64 - 1)
         self._log = []
-        read_house(&H, house.row(), players, decks)
+        read_house(&H, house.row(), players, decks, finding_friends)
         round_init(&self.R, &H, players, decks, finding_friends, rank,
                    -1 if landlord is None else landlord, &self.g)
         round_draw(&self.R, &self.g)

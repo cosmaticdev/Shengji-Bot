@@ -484,6 +484,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W,
     for s in range(R.n):
         if s == me:
             continue
+        # Assumes that the landlord did not bury a card shown in a bid; those are all trumps.
         for c in range(NCARD):
             k = min(R.known[s][c], min(left[c], cap[s]))
             W.hand[s][c] += k
@@ -813,7 +814,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
             pool[i] = (<Agent?>agents[i]).c
         if games.shape[1] > 6:
             for i, row in enumerate(np.asarray(games[:, 6:]).tolist()):
-                read_house(&H[i], row, games[i, 0], games[i, 1])
+                read_house(&H[i], row, games[i, 0], games[i, 1], games[i, 2])
         with nogil:
             for i in range(n_games):
                 deal.s = games[i, 5]

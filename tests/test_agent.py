@@ -8,6 +8,7 @@ from shengji_bot.engine.features import BELIEF_DIMS, DIMS, play_features, state_
 from shengji_bot.engine.game import Table
 from shengji_bot.engine.moves import candidates
 from shengji_bot.engine.net import Net
+from shengji_bot.model import load_model
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
@@ -221,6 +222,10 @@ def test_recorded_deals_are_the_real_ones():
     holders = holders.reshape(-1, *BELIEF_DIMS).sum(1)
     assert set(holders[:, -1]) <= {0, 8} and (holders[:, 3:5] == 0).all()
     assert (holders[:, :3].sum(1) > 0).all() and holders[:, :3].max() <= 25
+    # Nobody holds more copies than exist, even after a landlord buried a card shown in a bid.
+    agents = [load_model("level4").agent(eps=0.3, slot=0)] * 2
+    *_, deals = run_rounds(agents, games(1500), seats(1500), 1, 0, 0, 20_000)
+    assert deals[:, DIMS["play_state"] :].max() == 2
 
 
 def test_beliefs_steer_the_sampled_deals():

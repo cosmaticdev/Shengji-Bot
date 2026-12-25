@@ -279,7 +279,7 @@ def test_checkpoints_need_the_same_population(tmp_path):
 
 
 def test_the_gpu_trains_like_the_cpu():
-    gpu = torch.accelerator.current_accelerator(check_available=True)
+    gpu = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else None
     if gpu is None:
         pytest.skip("no GPU")
     assert pick_device() == gpu
@@ -311,7 +311,8 @@ def test_a_faulty_gpu_is_not_used(monkeypatch, fault):
     monkeypatch.setattr(
         torch.Tensor, "to", lambda t, d, to=torch.Tensor.to: t if d is fake else to(t, d)
     )
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda check_available: fake)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: fake)
     with pytest.warns(
         UserWarning, match="wrong results" if fault == "wrong" else "no kernel image$"
     ):
@@ -322,6 +323,6 @@ def test_a_faulty_gpu_is_not_used(monkeypatch, fault):
 
 
 def test_no_gpu_means_the_cpu(monkeypatch):
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda check_available: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     assert pick_device() == torch.device("cpu") == pick_device("cpu")
     assert learner.describe(pick_device()) == "cpu, full precision"

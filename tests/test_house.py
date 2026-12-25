@@ -35,6 +35,7 @@ def test_parsing():
     rules = HouseRules.parse("site,friends=2,power,bonus=off,kitty_bid=rank,throw-penalty")
     assert rules == HouseRules(2, power=True, uncapped=True, kitty_bid="rank", throw_penalty=True)
     assert HouseRules.parse("kitty=12") == HouseRules(kitty=12)
+    assert HouseRules.parse("friend-cards=not-highest").friend_cards == "not-highest"
     for bad in ("nonsense", "power=maybe", "bidding=highest", "friends=x"):
         with pytest.raises(ValueError):
             HouseRules.parse(bad)

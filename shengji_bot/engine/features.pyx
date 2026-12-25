@@ -366,7 +366,8 @@ cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil
     for c in range(NCARD):
         for k in range(1, min(R.n, MEMORY + 1)):
             s = (seat + k) % R.n
-            x[V.slot[c] * HOLDERS + k - 1] = R.hand[s][c] - R.known[s][c]
+            # The landlord may have buried a card shown in a bid, which nobody else can tell.
+            x[V.slot[c] * HOLDERS + k - 1] = max(0, R.hand[s][c] - R.known[s][c])
         if seat != R.landlord:
             x[V.slot[c] * HOLDERS + MEMORY] = R.kitty[c]
 

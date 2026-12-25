@@ -24,9 +24,9 @@ def pick_device(name: str = "auto") -> torch.device:
     """
     if name != "auto":
         return torch.device(name)
-    gpu = torch.accelerator.current_accelerator(check_available=True)
-    if gpu is None:
+    if not torch.accelerator.is_available():
         return torch.device("cpu")
+    gpu = torch.accelerator.current_accelerator()
     try:
         if trains_correctly(gpu, half=False):
             return gpu

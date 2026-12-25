@@ -130,7 +130,7 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 | `--against level4 level5` | more opponents to practise against |
 | `--start-from RUN` | begin with the final population of another run; the new networks may be wider |
 | `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares |
-| `--device cpu` | default: CUDA or Apple GPU if there is one |
+| `--device cpu` | default: any working GPU, else the CPU |
 | `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
 | `--fresh` | ignore checkpoints and start over |
 
@@ -145,6 +145,34 @@ The levels are only recipes for this trainer. They live in
 ```bash
 python train_levels.py 1 2 3
 ```
+
+### GPUs
+
+Training uses a GPU by itself if PyTorch can reach one. Before relying on it, the trainer
+takes a few steps on both the GPU and the CPU and compares them. If the card fails, training
+continues on the CPU and says why. Half precision is checked the same way. The first line of
+the log names the device in use.
+
+What matters is installing the PyTorch build for your card. On Linux and Windows,
+[uv](https://docs.astral.sh/uv/guides/integration/pytorch/) can pick it for you:
+
+```bash
+uv pip install -e '.[dev]' --torch-backend=auto
+```
+
+| Card | Linux | Windows | macOS |
+|---|---|---|---|
+| NVIDIA | automatic, also with plain `pip` | automatic with `uv` | - |
+| AMD Radeon | automatic with `uv` | install [AMD's own build](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html) first | - |
+| Intel Arc | automatic with `uv` | automatic with `uv` | - |
+| Apple M series | - | - | automatic, also with plain `pip` |
+
+So far this has only been run on an Apple M5; the others follow PyTorch's documentation.
+
+The GPU only does the learning. Self-play runs on the CPU at the same time, so both matter.
+For one step of level 6 on an Apple M5, self-play took 1.1 s, and learning took 1.4 s on the
+GPU or 5.0 s on the CPU. A faster GPU would therefore soon be waiting for self-play; more CPU
+cores help just as much. Small networks gain less.
 
 ### Weight files
 

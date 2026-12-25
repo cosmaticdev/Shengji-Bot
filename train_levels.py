@@ -76,7 +76,7 @@ def main(argv=None) -> None:
     parser.add_argument("levels", type=int, nargs="*", help="default: all, in order")
     parser.add_argument("--models", type=Path, default=BUNDLED, help="where to save them")
     parser.add_argument("--runs", type=Path, default=Path("runs"), help="checkpoints and history")
-    parser.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
+    parser.add_argument("--device", default="auto", help="default: any working GPU, else cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fresh", action="store_true", help="ignore existing checkpoints")
     args = parser.parse_args(argv)

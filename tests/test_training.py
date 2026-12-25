@@ -15,6 +15,7 @@ from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
+from shengji_bot.train import learner  # noqa: E402
 from shengji_bot.train.learner import PopulationNet, pick_device  # noqa: E402
 from shengji_bot.train.trainer import (  # noqa: E402
     CheckpointError,
@@ -247,17 +248,50 @@ def test_checkpoints_need_the_same_population(tmp_path):
         Trainer(TINY, tiny_config(population=4), Stop(1), tmp_path).resume()
 
 
-def test_half_precision_gradients_agree():
-    if pick_device().type == "cpu":
+def test_the_gpu_trains_like_the_cpu():
+    gpu = torch.accelerator.current_accelerator(check_available=True)
+    if gpu is None:
         pytest.skip("no GPU")
-    x = (torch.rand(2, 4096, 300) < 0.1).to(torch.uint8) * 100
-    y, lr, after = torch.rand(2, 4096, 3) - 0.5, torch.full((2,), 1e-3), []
-    for half in (False, True):
-        torch.manual_seed(0)
-        net = PopulationNet(2, 300, (256, 128), pick_device())
-        net.half = half
-        for _ in range(3):
-            net.step(x.to(net.device), y.to(net.device), lr.to(net.device))
-        after.append([m.cpu().flatten() for m in net.moment1])
-    for a, b in zip(*after, strict=True):
-        assert torch.cosine_similarity(a, b, dim=0) > 0.999
+    assert pick_device() == gpu
+    assert learner.trains_correctly(gpu, half=False) and learner.half_works(gpu)
+    assert learner.describe(gpu).endswith("half precision")
+
+
+@pytest.mark.parametrize("fault", ["wrong", "crash"])
+def test_a_faulty_gpu_is_not_used(monkeypatch, fault):
+    class Broken(PopulationNet):
+        def step(self, x, y, lr):
+            loss = super().step(x, y, lr)
+            if self.device.type != "cpu":
+                if fault == "crash":
+                    raise RuntimeError("no kernel image\nfor this card")
+                self.moment1[0].fill_(float("nan"))
+            return loss
+
+    # A stand-in for a card, really computed on the CPU.
+    fake = type("Fake", (), {"type": "cuda"})()
+    real = learner.PopulationNet.__init__
+
+    def init(self, members, inputs, hidden, device, *args, **kw):
+        real(self, members, inputs, hidden, torch.device("cpu"), *args, **kw)
+        self.device = device
+
+    monkeypatch.setattr(Broken, "__init__", init)
+    monkeypatch.setattr(learner, "PopulationNet", Broken)
+    monkeypatch.setattr(
+        torch.Tensor, "to", lambda t, d, to=torch.Tensor.to: t if d is fake else to(t, d)
+    )
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda check_available: fake)
+    with pytest.warns(
+        UserWarning, match="wrong results" if fault == "wrong" else "no kernel image$"
+    ):
+        assert pick_device() == torch.device("cpu")
+    learner.half_works.cache_clear()
+    assert not learner.half_works(fake)
+    learner.half_works.cache_clear()
+
+
+def test_no_gpu_means_the_cpu(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda check_available: None)
+    assert pick_device() == torch.device("cpu") == pick_device("cpu")
+    assert learner.describe(pick_device()) == "cpu, full precision"

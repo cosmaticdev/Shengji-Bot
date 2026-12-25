@@ -23,7 +23,7 @@ from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
 from shengji_bot.engine.features import DIMS
 from shengji_bot.model import Model
-from shengji_bot.train.learner import BeliefNet, PopulationNet, pick_device
+from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
@@ -102,6 +102,7 @@ class Trainer:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = pick_device(config.device)
+        log(f"{spec.name}: learning on {describe(self.device)}")
         self.rng = np.random.default_rng(config.seed)
         torch.manual_seed(config.seed)
         members = config.population

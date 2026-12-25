@@ -200,7 +200,7 @@ def main(argv=None) -> int:
     p.add_argument("--against", nargs="+", default=(), metavar="MODEL", help="extra opponents")
     p.add_argument("--start-from", metavar="RUN", help="begin with another run's population")
     p.add_argument("--format", type=parse_format, nargs="+", help="e.g. 4p2d 5p2d-ff")
-    p.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
+    p.add_argument("--device", default="auto", help="default: any working GPU, else cpu")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--runs", type=Path, default=Path("runs"), help="checkpoints and history")
     p.add_argument("--fresh", action="store_true", help="ignore existing checkpoints")

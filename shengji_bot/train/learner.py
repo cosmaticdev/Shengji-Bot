@@ -5,6 +5,9 @@ members at once while each keeps its own learning rate. The network predicts the
 parts of a round's outcome (win, levels, points). BeliefNet guesses the hidden cards.
 """
 
+import warnings
+from functools import lru_cache
+
 import torch
 
 from shengji_bot.engine.features import BELIEF_DIMS, DIMS
@@ -14,20 +17,67 @@ SCALE = 1024.0  # keeps half-precision gradients clear of underflow
 
 
 def pick_device(name: str = "auto") -> torch.device:
+    """The named device, or whatever GPU PyTorch was built for if it really works.
+
+    That covers NVIDIA and AMD (both called cuda), Intel (xpu) and Apple (mps).
+    """
     if name != "auto":
         return torch.device(name)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    gpu = torch.accelerator.current_accelerator(check_available=True)
+    if gpu is None:
+        return torch.device("cpu")
+    try:
+        if trains_correctly(gpu, half=False):
+            return gpu
+        problem = "it computes wrong results"
+    except (RuntimeError, NotImplementedError) as error:  # too old or new for this PyTorch
+        problem = str(error).strip().split("\n")[0]
+    warnings.warn(f"not using the GPU ({gpu.type}): {problem}", stacklevel=2)
+    return torch.device("cpu")
+
+
+@lru_cache
+def half_works(device: torch.device) -> bool:
+    """Half precision is over twice as fast on a GPU, but some cards get it wrong."""
+    if device.type == "cpu":
+        return False
+    try:
+        return trains_correctly(device, half=True)
+    except (RuntimeError, NotImplementedError):
+        return False
+
+
+def trains_correctly(device: torch.device, half: bool) -> bool:
+    """Take the same few small training steps there and on the CPU, and compare."""
+    rng = torch.Generator().manual_seed(0)
+    x = (torch.rand(2, 512, 300, generator=rng) < 0.1).to(torch.uint8) * 100
+    y, lr = torch.rand(2, 512, 3, generator=rng) - 0.5, torch.full((2,), 1e-3)
+    results = []
+    for where, precision in ((torch.device("cpu"), False), (device, half)):
+        rng.manual_seed(1)
+        net = PopulationNet(2, 300, (256, 128), where, rng, half=precision)
+        for _ in range(3):
+            loss = net.step(x.to(where), y.to(where), lr.to(where))
+        results.append([loss.cpu(), *(m.cpu().flatten() for m in net.moment1)])
+    # A NaN fails every comparison.
+    return all(torch.cosine_similarity(a, b, dim=0) > 0.999 for a, b in zip(*results, strict=True))
+
+
+def describe(device: torch.device) -> str:
+    """For the log, such as 'cuda (NVIDIA GeForce RTX 4070), half precision'."""
+    backend = getattr(torch, device.type, None)
+    name = backend.get_device_name(device) if hasattr(backend, "get_device_name") else ""
+    precision = "half" if half_works(device) else "full"
+    return f"{device}{f' ({name})' if name else ''}, {precision} precision"
 
 
 class PopulationNet:
     outputs = HEADS
 
-    def __init__(self, members, inputs, hidden, device, generator=None):
+    def __init__(self, members, inputs, hidden, device, generator=None, half=None):
         sizes = [inputs, *hidden, self.outputs]
         self.device = device
-        self.half = device.type != "cpu"  # more than twice as fast on a GPU
+        self.half = half_works(device) if half is None else half
         self.params = []
         for i, (a, b) in enumerate(zip(sizes, sizes[1:], strict=False)):
             # Inputs are sparse, so the first layer can start larger; start the output near 0.

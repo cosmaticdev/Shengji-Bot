@@ -570,6 +570,43 @@ cdef class Table:
         self.effective_suit(card)
         return self.R.T.pos[card]
 
+    # -- variations, for testing what bots can see --
+
+    def with_hidden(self, hands, kitty):
+        """A copy of this position with other cards in the hands and the kitty."""
+        cdef Table t = Table()
+        cdef Round* R = &t.R
+        cdef int s, c
+        self._need(PLAY)
+        before = sorted(c for s in range(self.R.n) for c in self.hand(s)) + self.kitty()
+        if sorted(before) != sorted([*(c for h in hands for c in h), *kitty]) or [
+                len(h) for h in hands] != [self.R.hn[s] for s in range(self.R.n)]:
+            raise ValueError("not a rearrangement of the hidden cards")
+        t.R = self.R
+        t.g = self.g
+        t._log = list(self._log)
+        memset(R.hand, 0, sizeof(R.hand))
+        memset(R.kitty, 0, sizeof(R.kitty))
+        for s in range(R.n):
+            for c in hands[s]:
+                R.hand[s][c] += 1
+        for c in kitty:
+            R.kitty[c] += 1
+        return t
+
+    def with_history_erased(self):
+        """A copy in which nobody remembers the cards of completed tricks."""
+        cdef Table t = self.with_hidden([self.hand(s) for s in range(self.R.n)], self.kitty())
+        cdef int k, s, i
+        memset(t.R.seen, 0, sizeof(t.R.seen))
+        memset(t.R.nopair, 0, sizeof(t.R.nopair))
+        for k in range(t.R.played):
+            s = (t.R.leader + k) % t.R.n
+            for i in range(t.R.plays[s].n):
+                t.R.seen[t.R.plays[s].c[i]] += 1
+        t._log = []
+        return t
+
     # -- actions --
 
     cdef int _seat(self, int seat) except -1:

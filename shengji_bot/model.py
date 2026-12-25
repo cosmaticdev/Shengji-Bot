@@ -7,12 +7,34 @@ from pathlib import Path
 import numpy as np
 
 from shengji_bot.engine.agent import Agent
-from shengji_bot.engine.features import DIMS
+from shengji_bot.engine.features import DIMS, DIMS_3
 from shengji_bot.engine.net import Net
 
 BUNDLED = Path(__file__).parent / "models"
-FORMAT = 3  # bump when the file layout or the meaning of the features changes
+FORMAT = 4  # bump when the file layout or the meaning of the features changes
 NETS = ("play", "setup", "belief")
+
+
+def add_inputs(net: str, weights):
+    """Give first-layer weights (..., inputs, outputs) from format 3 today's inputs.
+
+    The new ones start at zero, so predictions stay the same. Works on arrays and tensors.
+    """
+    parts = {"play": ("play_state", "play_action"), "setup": ("setup",), "belief": ("play_state",)}
+    old = [DIMS_3[p] for p in parts[net]]
+    if weights.shape[-2] != sum(old):
+        return weights
+    new = [DIMS[p] for p in parts[net]]
+    shape = (*weights.shape[:-2], sum(new), weights.shape[-1])
+    if isinstance(weights, np.ndarray):
+        out = np.zeros(shape, weights.dtype)
+    else:
+        out = weights.new_zeros(shape)
+    a = b = 0
+    for was, now in zip(old, new, strict=True):
+        out[..., b : b + was, :] = weights[..., a : a + was, :]
+        a, b = a + was, b + now
+    return out
 
 
 @dataclass
@@ -81,7 +103,8 @@ class Model:
     def load(cls, path) -> "Model":
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["meta"]))
-            if meta.pop("format") != FORMAT or meta.pop("dims") != DIMS:
+            made = meta.pop("format"), meta.pop("dims")
+            if made not in ((FORMAT, DIMS), (3, DIMS_3 | {"one": DIMS["one"]})):
                 raise ValueError(f"{path} was made by a different version of shengji-bot")
             nets = {}
             for name in NETS:
@@ -90,6 +113,9 @@ class Model:
                     (z[f"{name}_w{i}"].astype(np.float32), z[f"{name}_b{i}"].astype(np.float32))
                     for i in range(layers)
                 ]
+                if layers:
+                    weights, bias = nets[name][0]
+                    nets[name][0] = add_inputs(name, weights), bias
         meta["goal"] = tuple(meta["goal"])
         return cls(**nets, **meta)
 

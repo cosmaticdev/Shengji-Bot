@@ -23,10 +23,20 @@ ctypedef struct Bid:
     int8_t count
 
 
+# House rules, in the order of HouseRules in shengji_bot/house.py. Zeros are the defaults.
+cdef enum:
+    HOUSE = 13
+
+ctypedef struct House:
+    int8_t friends, kitty, power, throw_penalty, bonus, uncapped, single_join, first_bidder
+    int8_t bidding, joker_bids, reinforce, kitty_bid, friend_cards
+
+
 # One round, from the first draw to the score. Plain data, so search can copy it.
 ctypedef struct Round:
+    House H
     int8_t n, d, ff, phase
-    int8_t rank
+    int8_t rank             # 13: the no-trump rank after ace, where no card has the rank
     int8_t landlord         # -1 until the first bid of a new match settles it
     int8_t open_seat        # whether the bid winner becomes landlord
     int8_t turn
@@ -36,6 +46,9 @@ ctypedef struct Round:
     Trump T
     Bid bid
     int8_t bid_no           # number of bids so far
+    int8_t first_bid        # seat of the first bid, or -1
+    int8_t bade[MAXN]       # the card each seat bid last, or -1
+    int8_t bade_n[MAXN]     # and how many of it
     int8_t asked[MAXN]      # bid_no when each seat last chose, or -1
     int8_t redeals          # opening deals on which nobody bid
     int8_t closing          # consecutive seats that passed after the last card
@@ -57,6 +70,7 @@ ctypedef struct Round:
     int8_t fskip[MAXF]
     int8_t fseat[MAXF]
     int16_t pts[MAXN]
+    int16_t fines[MAXN]     # points lost by failed throws
 
     int8_t leader, played, winner
     int16_t tpts            # points on the table
@@ -65,8 +79,8 @@ ctypedef struct Round:
     Play plays[MAXN]
     int8_t thrown           # cards taken back from a failed throw in this trick
 
-    int16_t att             # attackers' final points
-    int16_t bonus           # part of att that came from the kitty
+    int att                 # attackers' final points
+    int bonus               # part of att that came from the kitty
     int8_t delta            # levels gained by the defenders (negative: attackers)
     int8_t defended
 
@@ -77,7 +91,8 @@ cdef double rnd_unit(Rng* g) noexcept nogil
 
 cdef int kitty_size(int n, int d) noexcept nogil
 cdef int friends(int n) noexcept nogil
-cdef void round_init(Round* R, int n, int d, int ff, int rank, int landlord, Rng* g) noexcept nogil
+cdef void round_init(Round* R, House* H, int n, int d, int ff, int rank, int landlord,
+                     Rng* g) noexcept nogil
 cdef void round_draw(Round* R, Rng* g) noexcept nogil
 cdef int bid_options(Round* R, int seat, Bid* out) noexcept nogil
 cdef void apply_bid(Round* R, Bid* b, Rng* g) noexcept nogil
@@ -86,7 +101,10 @@ cdef bint call_ok(Round* R, int card, int skip) noexcept nogil
 cdef void apply_call(Round* R, int card, int skip) noexcept nogil
 cdef void apply_play(Round* R, Play* p) noexcept nogil
 cdef int attack_points(Round* R) noexcept nogil
-cdef int level_delta(int points, int decks) noexcept nogil
+cdef int level_delta(int points, int decks, bint uncapped) noexcept nogil
+
+
+cdef int read_house(House* H, row, int players, int decks) except -1
 
 
 cdef class Table:

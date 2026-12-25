@@ -5,17 +5,24 @@
 //!   {"op":"units","rank":r,"suit":s|null,"lead":[..]}                          -> [[copies,[cards]]]
 //!   {"op":"trick","rank":r,"suit":s|null,"hands":[[..]],"plays":[[..]]}
 //!        -> {"led":[..],"ok":[bool],"winner":i}
-//! Cards use the numbering documented in shengji_bot/engine/rules.pyx.
+//!   {"op":"bids","rank":r,"seat":i,"landlord":i|null,"decks":d,"hand":[..],
+//!    "bids":[[seat,card,count]],"policy":[bidding,joker_bids,reinforce]}        -> [[card,count]]
+//!   {"op":"score","points":p,"decks":d,"small":bool}  -> levels won by the defenders (or < 0)
+//! Rank 13 is the no-trump rank. Policies are numbered as in shengji_bot/house.py. Cards use the numbering documented in shengji_bot/engine/rules.pyx.
 
 use std::io::{self, BufRead, Write};
 
 use serde_json::{json, Value};
+use shengji_mechanics::bidding::{Bid, BidPolicy, BidReinforcementPolicy, JokerBidPolicy};
+use shengji_mechanics::deck::Deck;
 use shengji_mechanics::hands::Hands;
+use shengji_mechanics::player::Player;
+use shengji_mechanics::scoring::{compute_level_deltas, GameScoringParameters};
 use shengji_mechanics::trick::{
     BombPolicy, CompoundFormats, PlayCards, ThrowEvaluationPolicy, TractorRequirements, Trick,
     TrickDrawPolicy, TrickFormat, TrickUnit,
 };
-use shengji_mechanics::types::{Card, Number, PlayerID, Suit, Trump, FULL_DECK};
+use shengji_mechanics::types::{Card, Number, PlayerID, Rank, Suit, Trump, FULL_DECK};
 
 const SUITS: [Suit; 4] = [Suit::Spades, Suit::Hearts, Suit::Diamonds, Suit::Clubs];
 const NUMBERS: [Number; 13] = [
@@ -119,20 +126,89 @@ fn trick(trump: Trump, q: &Value) -> Value {
     json!({"led": led, "ok": ok, "winner": trick.complete().ok().map(|e| e.winner.0)})
 }
 
+fn bids(q: &Value) -> Value {
+    let int = |v: &Value| v.as_u64().unwrap() as usize;
+    let me = PlayerID(int(&q["seat"]));
+    let mut hands = Hands::new([me]);
+    hands.add(me, cards(&q["hand"])).unwrap();
+    let rank = NUMBERS
+        .get(int(&q["rank"]))
+        .map_or(Rank::NoTrump, |n| Rank::Number(*n));
+    let players: Vec<Player> = (0..8)
+        .map(|i| {
+            let mut p = Player::new(PlayerID(i), i.to_string());
+            p.set_rank(rank);
+            p
+        })
+        .collect();
+    let earlier: Vec<Bid> = q["bids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| Bid {
+            id: PlayerID(int(&b[0])),
+            card: card(int(&b[1])),
+            count: int(&b[2]),
+            epoch: 0,
+        })
+        .collect();
+    let mut answer: Vec<(usize, usize)> = Bid::valid_bids(
+        me,
+        &earlier,
+        &hands,
+        &players,
+        q["landlord"].as_u64().map(|i| PlayerID(i as usize)),
+        0,
+        match int(&q["policy"][0]) {
+            0 => BidPolicy::JokerOrGreaterLength,
+            1 => BidPolicy::JokerOrHigherSuit,
+            _ => BidPolicy::GreaterLength,
+        },
+        match int(&q["policy"][2]) {
+            0 => BidReinforcementPolicy::ReinforceWhileWinning,
+            1 => BidReinforcementPolicy::OverturnOrReinforceWhileWinning,
+            _ => BidReinforcementPolicy::ReinforceWhileEquivalent,
+        },
+        match int(&q["policy"][1]) {
+            0 => JokerBidPolicy::BothTwoOrMore,
+            1 => JokerBidPolicy::BothNumDecks,
+            2 => JokerBidPolicy::LJNumDecksHJNumDecksLessOne,
+            _ => JokerBidPolicy::Disabled,
+        },
+        int(&q["decks"]),
+    )
+    .unwrap()
+    .iter()
+    .map(|b| (id(b.card), b.count))
+    .collect();
+    answer.sort();
+    answer.dedup();
+    json!(answer)
+}
+
+fn score(q: &Value) -> Value {
+    let decks = vec![Deck::default(); q["decks"].as_u64().unwrap() as usize];
+    let points = q["points"].as_i64().unwrap() as isize;
+    let small = q["small"].as_bool().unwrap();
+    let r =
+        compute_level_deltas(&GameScoringParameters::default(), &decks, points, small).unwrap();
+    json!(r.landlord_delta as i64 - r.non_landlord_delta as i64)
+}
+
 fn main() {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     for line in io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let number = NUMBERS[q["rank"].as_u64().unwrap() as usize];
+        let number = NUMBERS
+            .get(q["rank"].as_u64().unwrap_or(0) as usize)
+            .copied();
         let trump = match q["suit"].as_u64() {
             Some(s) => Trump::Standard {
-                number,
+                number: number.unwrap(),
                 suit: SUITS[s as usize],
             },
-            None => Trump::NoTrump {
-                number: Some(number),
-            },
+            None => Trump::NoTrump { number },
         };
         let answer = match q["op"].as_str().unwrap() {
             "legal" => json!(format(trump, &cards(&q["lead"])).is_legal_play(
@@ -142,6 +218,8 @@ fn main() {
                 BombPolicy::NoBombs,
             )),
             "units" => units(trump, &cards(&q["lead"])),
+            "bids" => bids(&q),
+            "score" => score(&q),
             "trick" => trick(trump, &q),
             op => panic!("unknown op {op}"),
         };

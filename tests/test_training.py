@@ -9,8 +9,9 @@ import pytest
 import shengji_bot
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent
+from shengji_bot.engine.features import DIMS, DIMS_3
 from shengji_bot.export import export
-from shengji_bot.model import BUNDLED, Model, available, load_model
+from shengji_bot.model import BUNDLED, Model, add_inputs, available, load_model
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
@@ -111,7 +112,7 @@ def test_belief_network_learns_who_holds_what(tmp_path):
     assert model.agent(search=False).belief_net is None
     export(kept, tmp_path / "b.pt")
     shapes = {k: v.shape for k, v in torch.load(tmp_path / "b.pt")["belief"].items()}
-    assert shapes["0.weight"] == (32, 1352) and shapes["2.weight"] == (348, 32)
+    assert shapes["0.weight"] == (32, DIMS["play_state"]) and shapes["2.weight"] == (348, 32)
     # It continues from a checkpoint and passes to a wider child.
     child = replace(spec, name="child", hidden=(24, 16), belief_hidden=(48,))
     train(child, config, Stop(1), tmp_path / "c.npz", runs=tmp_path, start_from="belief")
@@ -223,6 +224,35 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
 
     got = net(torch.from_numpy(x).float() / 100).detach().numpy()
     np.testing.assert_allclose(got, Net(model.play)(x), rtol=0, atol=0.01 * np.abs(got).max())
+
+
+def test_older_weights_keep_their_predictions():
+    """Format 3 had fewer inputs; features they did not know make no difference."""
+    rng = np.random.default_rng(3)
+    state, action, setup = (DIMS[k] for k in ("play_state", "play_action", "setup"))
+    old_state, old_action, old_setup = (DIMS_3[k] for k in ("play_state", "play_action", "setup"))
+    known = {
+        "play": [*range(old_state), *range(state, state + old_action)],
+        "setup": [*range(old_setup)],
+        "belief": [*range(old_state)],
+    }
+    for net, total in (("play", state + action), ("setup", setup), ("belief", state)):
+        x = rng.random((5, total), np.float32)
+        old = rng.random((len(known[net]), 7), np.float32)
+        for weights in (old, torch.from_numpy(old)[None]):
+            new = np.asarray(add_inputs(net, weights)).reshape(total, 7)
+            np.testing.assert_array_equal(new[known[net]], old)
+            np.testing.assert_allclose(x @ new, x[:, known[net]] @ old, rtol=1e-5)
+        assert add_inputs(net, new) is new
+
+    # The same for a population that is still training.
+    grown = PopulationNet(2, setup, (16,), torch.device("cpu"), kind="setup")
+    saved = grown.state()
+    for key in ("params", "moment1", "moment2", "average"):
+        saved[key] = [saved[key][0][:, :old_setup], *saved[key][1:]]
+    grown.load(saved)
+    assert not grown.params[0][:, old_setup:].any()
+    assert (grown.params[0][:, :old_setup] == saved["params"][0]).all()
 
 
 def inputs_of(model):

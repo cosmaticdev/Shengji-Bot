@@ -162,7 +162,7 @@ def test_only_counting_tiers_use_played_cards():
             assert candidates(table, tier) == candidates(forgot, tier)
         differs += (state_features(table, me, 4) != state_features(forgot, me, 4)).any()
         # Tier 5 also knows who played what: erasing it changes the last block.
-        new = slice(772, None)
+        new = slice(772, 1352)
         assert not state_features(table, me, 4)[new].any()
         assert (state_features(table, me, 5)[new] != state_features(forgot, me, 5)[new]).any()
     assert differs > 20

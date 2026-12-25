@@ -16,7 +16,7 @@ import numpy as np
 
 from libc.stdint cimport int8_t, int16_t, int32_t, int64_t, uint8_t
 from libc.math cimport exp
-from libc.stdlib cimport free, malloc
+from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcpy, memset
 
 from shengji_bot.engine.features cimport (
@@ -40,9 +40,11 @@ from shengji_bot.engine.game cimport (
     CALL,
     DONE,
     DRAW,
+    HOUSE,
     MAXB,
     PLAY,
     Bid,
+    House,
     Rng,
     Round,
     Table,
@@ -52,6 +54,7 @@ from shengji_bot.engine.game cimport (
     apply_play,
     bid_options,
     call_ok,
+    read_house,
     rnd,
     rnd_below,
     rnd_unit,
@@ -149,12 +152,16 @@ cdef void _scratch_free(Scratch* S) noexcept nogil:
 # ---------------------------------------------------------------------------- outcome
 
 cdef void outcome(Round* R, int seat, float* out) noexcept nogil:
-    """(win, levels, points) for one seat, each within [-1, 1]."""
+    """(win, levels / 3, points) for one seat, within [-1, 1] when levels are capped.
+
+    Beyond five levels it makes no difference how many there are: they are too rare to
+    learn from and would drown out everything else.
+    """
     cdef float side = 1 if R.team[seat] == 1 else -1
     cdef float half = 40 * R.d
     out[0] = side if R.defended else -side
-    out[1] = side * R.delta / 3
-    out[2] = side * max(-1.0, (half - R.att) / half)
+    out[1] = side * max(-5, min(5, R.delta)) / 3.0
+    out[2] = side * max(-1.0, min(1.0, (half - R.att) / half))
 
 
 cdef inline float _value(CAgent* A, float* o) noexcept nogil:
@@ -368,26 +375,44 @@ cdef int choose_bury(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape) noexce
 
 cdef void choose_call(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, int* card,
                       int* skip) noexcept nogil:
-    """Friends are named by one of the two highest plain ranks."""
-    cdef int s, c, k, n = 0, r = 13, found = 0
+    """Friends are named by the two highest ranks allowed, and by trumps where allowed."""
+    cdef int s, c, k, r, n = 0, found = 0, before
+    cdef uint8_t cards[16]
     cdef uint8_t oc[MAXO]
     cdef uint8_t ok[MAXO]
-    while found < 2:
-        r -= 1
+    cdef int listed = 0
+    for r in range(12, -1, -1):
+        if found == 2:
+            break
         if r == R.rank:
             continue
-        found += 1
+        before = listed
         for s in range(4):
-            c = s * 13 + r
             for k in range(R.d):
-                if call_ok(R, c, k):
-                    oc[n] = c
-                    ok[n] = k
-                    if A.kind == NET:
-                        encode_call(R, c, k, S.setup[n])
-                    else:
-                        S.q[n] = _rule_call(R, c, k)
-                    n += 1
+                if call_ok(R, s * 13 + r, k):
+                    cards[listed] = s * 13 + r
+                    listed += 1
+                    break
+        found += listed > before
+    if R.H.friend_cards == 1:
+        for s in range(4):
+            if R.rank < 13:
+                cards[listed] = s * 13 + R.rank
+                listed += 1
+        cards[listed] = SMALL_JOKER
+        cards[listed + 1] = SMALL_JOKER + 1
+        listed += 2
+    for s in range(listed):
+        c = cards[s]
+        for k in range(R.d):
+            if call_ok(R, c, k):
+                oc[n] = c
+                ok[n] = k
+                if A.kind == NET:
+                    encode_call(R, c, k, S.setup[n])
+                else:
+                    S.q[n] = _rule_call(R, c, k)
+                n += 1
     k = _pick_setup(S, n, A, g, tape, R.landlord)
     card[0] = oc[k]
     skip[0] = ok[k]
@@ -700,6 +725,7 @@ cdef class Agent:
         self.c.depth = depth
 
 
+# Optionally followed by the house rules, as in HouseRules.row().
 GAME_FIELDS = ("players", "decks", "finding_friends", "rank", "landlord", "seed")
 
 
@@ -719,17 +745,18 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef Scratch* S
     cdef Scratch* S2
     cdef Round* R
+    cdef House* H
     cdef Rng deal, g
     cdef Tape tp, ts, td
     cdef Tape* ptp = NULL
     cdef Tape* pts = NULL
     cdef Tape* ptd = NULL
     cdef uint8_t[:, ::1] dx
-    if games.shape[1] != 6 or seats.shape[1] != MAXN or seats.shape[0] != n_games:
+    if games.shape[1] not in (6, 6 + HOUSE) or seats.shape[1] != MAXN or seats.shape[0] != n_games:
         raise ValueError("bad shapes")
     for i in range(n_games):
         p, d, ff, r, l = (games[i, j] for j in range(5))
-        if not (4 <= p <= 8 and 2 <= d <= 4 and 0 <= r < 13 and -1 <= l < p and (ff or p % 2 == 0)):
+        if not (4 <= p <= 8 and 2 <= d <= 4 and 0 <= r <= 13 and -1 <= l < p and (ff or p % 2 == 0)):
             raise ValueError(f"bad game {[games[i, j] for j in range(6)]}")
         for s in range(p):
             if not 0 <= seats[i, s] < n:
@@ -772,20 +799,25 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     S = _scratch()
     S2 = _scratch()
     R = <Round*>malloc(sizeof(Round))
-    if pool == NULL or S == NULL or S2 == NULL or R == NULL:
+    H = <House*>calloc(max(1, n_games), sizeof(House))
+    if pool == NULL or S == NULL or S2 == NULL or R == NULL or H == NULL:
         free(pool)
         _scratch_free(S)
         _scratch_free(S2)
         free(R)
+        free(H)
         raise MemoryError
     g.s = seed
     try:
         for i in range(n):
             pool[i] = (<Agent?>agents[i]).c
+        if games.shape[1] > 6:
+            for i, row in enumerate(np.asarray(games[:, 6:]).tolist()):
+                read_house(&H[i], row, games[i, 0], games[i, 1])
         with nogil:
             for i in range(n_games):
                 deal.s = games[i, 5]
-                round_init(R, games[i, 0], games[i, 1], games[i, 2], games[i, 3],
+                round_init(R, &H[i], games[i, 0], games[i, 1], games[i, 2], games[i, 3],
                            games[i, 4], &deal)
                 for s in range(R.n):
                     who[s] = &pool[seats[i, s]]
@@ -798,6 +830,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         _scratch_free(S)
         _scratch_free(S2)
         free(R)
+        free(H)
     if pa is not None:
         pa = tuple(a[:tp.n] for a in pa)
     if sa is not None:

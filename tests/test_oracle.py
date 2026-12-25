@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from shengji_bot.engine.game import Table, levels_for
 from shengji_bot.engine.rules import Rules
+from shengji_bot.house import CHOICES, HouseRules
 
 ORACLE = Path(__file__).parents[1] / "tools/oracle/target/release/shengji-oracle"
 CASES = int(os.environ.get("ORACLE_CASES", 4000))
@@ -28,6 +30,8 @@ def ask(queries):
 
 def random_trump(rng):
     # Low and high ranks exercise the gaps that the trump rank leaves in a suit.
+    if rng.random() < 0.05:
+        return 13, None  # the no-trump rank
     return rng.randrange(13), rng.choice([None, 0, 1, 2, 3])
 
 
@@ -151,3 +155,49 @@ def test_throws_and_winners_match():
     assert any(len(q["plays"][0]) != len(t["led"]) for q, t in zip(queries, theirs, strict=True))
     for q, a, b in zip(queries, ours, theirs, strict=True):
         assert a == b, q
+
+
+def test_bids_match():
+    rng, queries, ours = random.Random(4), [], []
+    names = ("bidding", "joker_bids", "reinforce")
+    for seed in range(CASES // 8):
+        house = HouseRules(**{n: rng.choice(CHOICES[n]) for n in names})
+        policy = [CHOICES[n].index(getattr(house, n)) for n in names]
+        decks, landlord = rng.choice([2, 3, 4]), rng.choice([None, 0])
+        table = Table(4, decks, False, rng.randrange(14), landlord, seed, house)
+        earlier, drawn = [], 0
+        while table.phase == "draw":
+            seat, options = table.turn, table.bids()
+            hands = sum(len(table.hand(s)) for s in range(4))
+            if hands < drawn:
+                earlier = []  # nobody bid in the opening round: dealt again
+            drawn = hands
+            queries.append(
+                {"op": "bids", "rank": table.rank, "seat": seat, "landlord": landlord,
+                 "decks": decks, "hand": table.hand(seat), "bids": earlier[:], "policy": policy}
+            )  # fmt: skip
+            ours.append(sorted(map(list, options)))
+            if options and rng.random() < 0.4:
+                bid = rng.choice(options)
+                table.bid(*bid)
+                earlier.append([seat, *bid])
+            else:
+                table.pass_bid()
+    assert sum(len(a) > 1 for a in ours) > 50
+    for q, a, b in zip(queries, ours, ask(queries), strict=True):
+        # The original lets a seat match the top bid again and again with the same cards.
+        mine = [bid[1:] for bid in q["bids"] if bid[0] == q["seat"]]
+        again = q["policy"][2] == 2 and mine and mine[-1][1] == q["bids"][-1][2]
+        if again and mine[-1] in b and mine[-1] not in a:
+            b.remove(mine[-1])
+        assert a == b, q
+
+
+def test_scores_match():
+    queries = [
+        {"op": "score", "points": p, "decks": d, "small": False}
+        for d in (2, 3, 4)
+        for p in range(-200, 1500, 5)
+    ]
+    for q, theirs in zip(queries, ask(queries), strict=True):
+        assert levels_for(q["points"], q["decks"], uncapped=True) == theirs, q

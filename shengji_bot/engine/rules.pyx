@@ -675,8 +675,8 @@ cdef class Rules:
     cdef Cache* cache
 
     def __cinit__(self, int rank, suit=None):
-        if not 0 <= rank < 13 or (suit is not None and not 0 <= suit < 4):
-            raise ValueError("rank must be 0..12 and suit 0..3 or None")
+        if not 0 <= rank < 13 + (suit is None) or (suit is not None and not 0 <= suit < 4):
+            raise ValueError("rank must be 0..12, or 13 without a suit, and suit 0..3 or None")
         trump_init(&self.T, rank, -1 if suit is None else suit)
         self.cache = cache_new()
         if self.cache == NULL:

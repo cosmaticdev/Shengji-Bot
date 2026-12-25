@@ -22,6 +22,7 @@ import torch
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
 from shengji_bot.engine.features import DIMS
+from shengji_bot.house import HouseRules
 from shengji_bot.model import Model
 from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
@@ -84,6 +85,7 @@ class Config:
     belief_lr: float = 1e-3
     noise: float = 0.02  # weight mutation, relative to each layer's spread
     formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
+    house: HouseRules | str = "mixed"  # see evaluate.sample_games
     device: str = "auto"
     seed: int = 0
     threads: int = 0  # 0: one per CPU core
@@ -107,10 +109,14 @@ class Trainer:
         torch.manual_seed(config.seed)
         members = config.population
         self.play_net = PopulationNet(members, PLAY_DIM, spec.hidden, self.device)
-        self.setup_net = PopulationNet(members, DIMS["setup"], spec.setup_hidden, self.device)
+        self.setup_net = PopulationNet(
+            members, DIMS["setup"], spec.setup_hidden, self.device, kind="setup"
+        )
         self.belief = None
         if spec.belief_hidden:
-            self.belief = BeliefNet(1, DIMS["play_state"], spec.belief_hidden, self.device)
+            self.belief = BeliefNet(
+                1, DIMS["play_state"], spec.belief_hidden, self.device, kind="belief"
+            )
         self.genes = [Genes.random(self.rng) for _ in range(members)]
         self.fixed = [Agent("rules"), *league]  # opponents that never change
         self.snapshots: list[Model] = []
@@ -148,7 +154,7 @@ class Trainer:
         return np.where(odd ^ swap[:, None], them[:, None], me[:, None]).astype(np.int32)
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
-        games = evaluate.sample_games(self.rng, rounds, self.cfg.formats)
+        games = evaluate.sample_games(self.rng, rounds, self.cfg.formats, self.cfg.house)
         seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
@@ -156,7 +162,7 @@ class Trainer:
         return [
             pool.submit(
                 run_rounds, agents, games[i : i + step], seats[i : i + step], seed + i,
-                step * 130, step * 40, deals,
+                step * 240, step * 60, deals,  # enough for the longest rounds
             )
             for i in range(0, rounds, step)
         ]  # fmt: skip
@@ -206,7 +212,7 @@ class Trainer:
         """Mean levels per round of each member against everyone else."""
         size = self.cfg.population
         pairs = self.cfg.eval_rounds * size // 2
-        games = evaluate.sample_games(self.rng, pairs, self.cfg.formats)
+        games = evaluate.sample_games(self.rng, pairs, self.cfg.formats, self.cfg.house)
         a = np.arange(pairs) % size
         # Meet every other agent equally often.
         b = (a + 1 + (np.arange(pairs) // size) % (len(agents) - 1)) % len(agents)

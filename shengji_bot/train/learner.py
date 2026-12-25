@@ -11,6 +11,7 @@ from functools import lru_cache
 import torch
 
 from shengji_bot.engine.features import BELIEF_DIMS, DIMS
+from shengji_bot.model import add_inputs
 
 HEADS = 3
 SCALE = 1024.0  # keeps half-precision gradients clear of underflow
@@ -74,9 +75,10 @@ def describe(device: torch.device) -> str:
 class PopulationNet:
     outputs = HEADS
 
-    def __init__(self, members, inputs, hidden, device, generator=None, half=None):
+    def __init__(self, members, inputs, hidden, device, generator=None, half=None, kind="play"):
         sizes = [inputs, *hidden, self.outputs]
         self.device = device
+        self.kind = kind  # play, setup or belief
         self.half = half_works(device) if half is None else half
         self.params = []
         for i, (a, b) in enumerate(zip(sizes, sizes[1:], strict=False)):
@@ -164,8 +166,10 @@ class PopulationNet:
         random but disconnected from the units after them, so predictions stay the same.
         """
         self.steps = state["steps"]
+        groups = ("params", "moment1", "moment2", "average")
+        state = {k: [add_inputs(self.kind, state[k][0]), *state[k][1:]] for k in groups}
         with torch.no_grad():
-            for k in ("params", "moment1", "moment2", "average"):
+            for k in groups:
                 for i, (mine, saved) in enumerate(zip(getattr(self, k), state[k], strict=True)):
                     if not grow:
                         mine.copy_(saved)

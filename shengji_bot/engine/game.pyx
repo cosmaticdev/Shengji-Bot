@@ -4,10 +4,12 @@ The `cdef` functions run without the GIL and drive self-play and search. `Table`
 wraps the same state for Python and validates everything it is given.
 
 Bidding, kitty and scoring rules follow https://robertying.com/shengji/rules.html
-and the default settings of https://github.com/rbtying/shengji (MIT).
+and the settings of https://github.com/rbtying/shengji (MIT), see shengji_bot/house.py.
 """
 
 import secrets
+
+from shengji_bot.house import PAGE
 
 from libc.string cimport memset
 
@@ -73,10 +75,12 @@ cdef void _shuffle(Round* R, Rng* g) noexcept nogil:
         R.deck[j] = t
 
 
-cdef void round_init(Round* R, int n, int d, int ff, int rank, int landlord,
+cdef void round_init(Round* R, House* rules, int n, int d, int ff, int rank, int landlord,
                      Rng* g) noexcept nogil:
     """Shuffle. landlord=-1 means the bid decides, as in the first round of a match."""
+    cdef House H = rules[0]
     memset(R, 0, sizeof(Round))
+    R.H = H
     R.n = n
     R.d = d
     R.ff = ff
@@ -84,32 +88,66 @@ cdef void round_init(Round* R, int n, int d, int ff, int rank, int landlord,
     R.landlord = landlord
     R.open_seat = landlord < 0
     R.ncards = NCARD * d
-    R.ksize = kitty_size(n, d)
+    R.ksize = H.kitty if H.kitty else kitty_size(n, d)
     _shuffle(R, g)
     R.starter = landlord if landlord >= 0 else rnd_below(g, n)
     R.bid.seat = -1
+    R.first_bid = -1
     memset(R.asked, -1, MAXN)
+    memset(R.bade, -1, MAXN)
     R.phase = DRAW
 
 
 # ----------------------------------------------------------------- drawing and bidding
 
-cdef int bid_options(Round* R, int seat, Bid* out) noexcept nogil:
-    cdef int i, card, k, have, m = 0
-    cdef bint joker
+cdef int _joker_minimum(Round* R, int card) noexcept nogil:
+    """Jokers needed for a no-trump bid."""
+    if R.H.joker_bids == 0:
+        return 1 if R.rank == 13 else 2
+    if R.H.joker_bids == 3:
+        return MAXD + 1
+    return R.d - (R.H.joker_bids == 2 and card == BIG_JOKER)
+
+
+cdef bint _outbids(Round* R, int card, int count) noexcept nogil:
+    """Whether a bid by somebody else beats the top bid."""
     cdef Bid* top = &R.bid
+    if top.seat < 0 or count != top.count:
+        return top.seat < 0 or count > top.count
+    if R.H.bidding == 2:
+        return False
+    if card >= SMALL_JOKER or top.card >= SMALL_JOKER:
+        return card >= SMALL_JOKER and card > top.card
+    # Suits rank spades, hearts, clubs, diamonds, and only for pairs or more.
+    return (R.H.bidding == 1 and count > 1
+            and _suit_rank(card // 13) > _suit_rank(top.card // 13))
+
+
+cdef inline int _suit_rank(int suit) noexcept nogil:
+    return 3 - suit if suit < 2 else suit - 2
+
+
+cdef int bid_options(Round* R, int seat, Bid* out) noexcept nogil:
+    cdef int i, card, k, m = 0
+    cdef bint joker, ok
+    cdef Bid* top = &R.bid
+    if R.rank == 13 and not R.open_seat:
+        return 0  # there is nothing to choose
     for i in range(6):
         joker = i >= 4
+        if not joker and R.rank == 13:
+            continue
         card = SMALL_JOKER + i - 4 if joker else i * 13 + R.rank
-        have = R.hand[seat][card]
-        for k in range(2 if joker else 1, have + 1):
-            if top.seat == seat:
-                # The leading bidder may only reinforce.
-                if card != top.card or k <= top.count:
-                    continue
-            elif top.seat >= 0 and k <= top.count:
-                if k < top.count or not joker or top.card >= card:
-                    continue
+        for k in range(1, R.hand[seat][card] + 1):
+            if top.seat == seat and R.H.reinforce != 1:
+                ok = card == top.card and k > top.count
+            else:
+                ok = _outbids(R, card, k) and not (joker and k < _joker_minimum(R, card))
+                if R.H.reinforce == 2 and top.seat >= 0 and card == R.bade[seat]:
+                    # Only with more cards than before, or two seats could go on forever.
+                    ok = ok or (k == top.count and k > R.bade_n[seat] and top.card < SMALL_JOKER)
+            if not ok:
+                continue
             out[m].seat = seat
             out[m].card = card
             out[m].count = k
@@ -117,11 +155,33 @@ cdef int bid_options(Round* R, int seat, Bid* out) noexcept nogil:
     return m
 
 
+# Spades, hearts, diamonds, clubs.
+cdef int[4] KITTY_ORDER = [3, 4, 2, 1]
+
+
+cdef int _kitty_bid(Round* R) noexcept nogil:
+    """The kitty card that names trump when nobody bid."""
+    cdef int i, c, tail = R.ncards - R.ksize, best = R.deck[tail]
+    if R.H.kitty_bid == 0:
+        return best
+    for i in range(tail, R.ncards):
+        c = R.deck[i]
+        if c >= SMALL_JOKER or c % 13 == R.rank:
+            return c
+        # Otherwise the last card in the reference's sorting order, which goes by suit.
+        if KITTY_ORDER[c // 13] > KITTY_ORDER[best // 13]:
+            best = c
+    return best
+
+
 cdef void _take_kitty(Round* R, Rng* g) noexcept nogil:
     cdef int i, c, tail = R.ncards - R.ksize
-    c = R.bid.card if R.bid.seat >= 0 else R.deck[tail]
+    c = R.bid.card if R.bid.seat >= 0 else _kitty_bid(R)
     if R.landlord < 0:
-        R.landlord = R.bid.seat if R.bid.seat >= 0 else R.starter
+        R.landlord = R.starter if R.bid.seat < 0 else (
+            R.first_bid if R.H.first_bidder else R.bid.seat)
+    if R.rank == 13:
+        c = BIG_JOKER
     trump_init(&R.T, R.rank, -1 if c >= SMALL_JOKER else c // 13)
     for i in range(tail, R.ncards):
         R.hand[R.landlord][R.deck[i]] += 1
@@ -131,13 +191,15 @@ cdef void _take_kitty(Round* R, Rng* g) noexcept nogil:
             R.team[i] = 1 if i == R.landlord else -1
         else:
             R.team[i] = (i - R.landlord) % 2 == 0
-    R.nf = friends(R.n) if R.ff else 0
+    R.nf = 0 if not R.ff else R.H.friends if R.H.friends else friends(R.n)
     R.phase = BURY
     R.turn = R.landlord
 
 
 cdef enum:
     MAX_REDEALS = 20
+    MAXK = 20       # largest kitty
+    MOST = 100      # levels, to fit the field
 
 
 cdef void round_draw(Round* R, Rng* g) noexcept nogil:
@@ -167,7 +229,7 @@ cdef void round_draw(Round* R, Rng* g) noexcept nogil:
         # Nobody bid in the opening round: deal again. The limit keeps players who
         # never bid from dealing forever; after it, the first to draw becomes landlord.
         redeals = R.redeals + 1
-        round_init(R, R.n, R.d, R.ff, R.rank, -1, g)
+        round_init(R, &R.H, R.n, R.d, R.ff, R.rank, -1, g)
         R.redeals = redeals
         round_draw(R, g)
         return
@@ -180,6 +242,10 @@ cdef void apply_bid(Round* R, Bid* b, Rng* g) noexcept nogil:
     cdef bint dealt = R.drawn == R.ncards - R.ksize
     if b.count:
         R.bid = b[0]
+        R.bade[seat] = b.card
+        R.bade_n[seat] = b.count
+        if R.first_bid < 0:
+            R.first_bid = seat
         R.bid_no += 1
         R.known[seat][b.card] = max(R.known[seat][b.card], b.count)
         R.closing = 0
@@ -211,8 +277,14 @@ cdef void apply_bury(Round* R, int card) noexcept nogil:
 
 
 cdef bint call_ok(Round* R, int card, int skip) noexcept nogil:
-    cdef int i
-    if not 0 <= card < SMALL_JOKER or not 0 <= skip < R.d or R.T.es[card] == TRUMP:
+    cdef int i, r = card % 13
+    if not 0 <= card < NCARD or not 0 <= skip < R.d:
+        return False
+    if R.H.friend_cards != 1 and R.T.es[card] == TRUMP:
+        return False
+    if R.H.friend_cards == 2 and (r == 12 or (R.rank == 12 and r == 11)):
+        return False
+    if R.H.friend_cards == 3 and card_points(card) and not (R.rank == 12 and r == 11):
         return False
     for i in range(R.called):
         if R.fcard[i] == card and R.fskip[i] == skip:
@@ -235,18 +307,21 @@ cdef int attack_points(Round* R) noexcept nogil:
     cdef int i, t = 0
     for i in range(R.n):
         if R.team[i] == 0:
-            t += R.pts[i]
+            t += R.pts[i] - R.fines[i]
+        elif R.team[i] == 1:
+            t += R.fines[i]
     return t
 
 
-cdef int level_delta(int points, int decks) noexcept nogil:
+cdef int level_delta(int points, int decks, bint uncapped) noexcept nogil:
     """Levels won by the defenders; zero or less once the attackers take over."""
     cdef int step = 20 * decks
-    if points == 0:
-        return 3
+    if points <= 0:  # below zero after fines
+        return 3 + (4 - points) // step if uncapped else 3
     if points < 2 * step:
         return 2 if points < step else 1
-    return -min(3, points // step - 2)
+    points = points // step - 2
+    return -points if uncapped else -min(3, points)
 
 
 cdef void _resolve_throw(Round* R, Play* p) noexcept nogil:
@@ -271,6 +346,8 @@ cdef void _resolve_throw(Round* R, Play* p) noexcept nogil:
                     kept.c[kept.n] = R.lead.u[i].c[j]
                     kept.n += 1
             R.thrown = p.n - kept.n
+            if R.H.throw_penalty:
+                R.fines[R.leader] += 10
             R.lead.u[0] = R.lead.u[i]
             R.lead.nu = 1
             R.lead.size = kept.n
@@ -312,10 +389,15 @@ cdef void _finish(Round* R) noexcept nogil:
             k += R.kitty[i] * card_points(i)
         for i in range(R.lead.nu):
             big = max(big, R.lead.u[i].w * R.lead.u[i].len)
-        R.bonus = 2 * big * k
+        R.bonus = k * (1 << min(big, 20) if R.H.power else 2 * big)
         R.att += R.bonus
-    R.delta = level_delta(R.att, R.d)
+    R.delta = max(-MOST, min(MOST, level_delta(R.att, R.d, R.H.uncapped)))
     R.defended = R.att < 40 * R.d
+    if R.H.bonus and R.ff and R.defended:
+        k = 0
+        for i in range(R.n):
+            k += R.team[i] == 1
+        R.delta += k < R.nf + 1
     R.phase = DONE
 
 
@@ -330,7 +412,7 @@ cdef void _end_trick(Round* R) noexcept nogil:
                         continue
                     if R.fskip[f]:
                         R.fskip[f] -= 1
-                    elif R.fseat[f] < 0:
+                    elif R.fseat[f] < 0 and not (R.H.single_join and R.team[s] == 1):
                         R.fseat[f] = s
                         R.team[s] = 1
         for f in range(R.nf):
@@ -393,9 +475,23 @@ cdef list _cards(uint8_t* counts):
     return [c for c in range(NCARD) for _ in range(counts[c])]
 
 
-def levels_for(int attack_points, int decks):
+def levels_for(int attack_points, int decks, bint uncapped=False):
     """Levels won by the defenders for this score (negative: won by the attackers)."""
-    return level_delta(attack_points, decks)
+    return level_delta(attack_points, decks, uncapped)
+
+
+cdef int read_house(House* H, row, int players, int decks) except -1:
+    """Check and store HouseRules.row()."""
+    cdef int kitty
+    f, kitty, H.power, H.throw_penalty, H.bonus, H.uncapped, H.single_join, H.first_bidder, *rest = row
+    H.bidding, H.joker_bids, H.reinforce, H.kitty_bid, H.friend_cards = rest
+    if not 0 <= f <= min(MAXF, players - 2):
+        raise ValueError(f"name 1 to {min(MAXF, players - 2)} friends at this table")
+    if kitty and not (0 < kitty <= MAXK and (NCARD * decks - kitty) % players == 0):
+        raise ValueError(f"a kitty of {kitty} cards does not deal evenly, or is over {MAXK}")
+    H.friends = f
+    H.kitty = kitty
+    return 0
 
 
 cdef class Table:
@@ -413,36 +509,38 @@ cdef class Table:
         cache_free(self.cache)
 
     def __init__(self, int players=4, int decks=2, bint finding_friends=False, int rank=0,
-                 landlord=None, seed=None):
+                 landlord=None, seed=None, house=PAGE):
+        cdef House H
         if not 4 <= players <= 8 or not 2 <= decks <= MAXD:
             raise ValueError("supported: 4-8 players and 2-4 decks")
         if players % 2 and not finding_friends:
             raise ValueError("an odd number of players needs finding_friends=True")
-        if not 0 <= rank < 13:
-            raise ValueError("rank must be 0 (two) to 12 (ace)")
+        if not 0 <= rank <= 13:
+            raise ValueError("rank must be 0 (two) to 12 (ace), or 13 (no-trump)")
         if landlord is not None and not 0 <= landlord < players:
             raise ValueError("landlord must be a seat")
         self.g.s = secrets.randbits(63) if seed is None else seed & (2**64 - 1)
         self._log = []
-        round_init(&self.R, players, decks, finding_friends, rank,
+        read_house(&H, house.row(), players, decks)
+        round_init(&self.R, &H, players, decks, finding_friends, rank,
                    -1 if landlord is None else landlord, &self.g)
         round_draw(&self.R, &self.g)
 
     @classmethod
     def from_hands(cls, hands, kitty, *, int rank, suit, int landlord=0, int decks=2,
-                   calls=None):
+                   calls=None, house=PAGE):
         """Start at the first trick with known cards. `calls` (friends) implies finding friends."""
-        cdef Table t = cls(len(hands), decks, calls is not None, rank, landlord, 0)
+        cdef Table t = cls(len(hands), decks, calls is not None, rank, landlord, 0, house)
         cdef Round* R = &t.R
         cdef int s, c
-        if suit is not None and not 0 <= suit < 4:
-            raise ValueError("suit must be 0..3 or None")
+        if suit is not None and (rank == 13 or not 0 <= suit < 4):
+            raise ValueError("suit must be 0..3 or None, and None at the no-trump rank")
         deck = [*kitty, *(c for h in hands for c in h)]
         if any(not 0 <= c < NCARD for c in deck) or any(deck.count(c) > decks for c in set(deck)):
             raise ValueError("cards do not come from these decks")
         if len({len(h) for h in hands}) != 1:
             raise ValueError("hands must be the same size")
-        round_init(R, len(hands), decks, calls is not None, rank, landlord, &t.g)
+        round_init(R, &R.H, len(hands), decks, calls is not None, rank, landlord, &t.g)
         trump_init(&R.T, rank, -1 if suit is None else suit)
         for s, hand in enumerate(hands):
             for c in hand:
@@ -454,7 +552,7 @@ cdef class Table:
         R.ksize = R.buried = len(kitty)
         R.turn = landlord
         if R.ff:
-            R.nf = friends(R.n)
+            R.nf = R.H.friends if R.H.friends else friends(R.n)
             R.phase = CALL
             for card, nth in calls:
                 t.call(card, nth)
@@ -496,7 +594,7 @@ cdef class Table:
 
     @property
     def trump_suit(self):
-        """0..3, None for no-trump. Only meaningful once drawing is over."""
+        """0..3, None for no trump suit. Only meaningful once drawing is over."""
         return None if self.R.phase == DRAW or self.R.T.suit < 0 else self.R.T.suit
 
     @property
@@ -527,6 +625,11 @@ cdef class Table:
     def points(self):
         """Points captured in tricks, per seat."""
         return [self.R.pts[i] for i in range(self.R.n)]
+
+    @property
+    def fines(self):
+        """Points lost by failed throws, per seat."""
+        return [self.R.fines[i] for i in range(self.R.n)]
 
     @property
     def attack_points(self):
@@ -669,7 +772,7 @@ cdef class Table:
         """Name a friend: whoever plays the nth copy (0 = first) of a card."""
         self._need(CALL)
         if not call_ok(&self.R, card, nth):
-            raise ValueError("friends are named by a non-trump card that is still callable")
+            raise ValueError("that card cannot name a friend here")
         apply_call(&self.R, card, nth)
 
     cdef int _play(self, cards, Play* p) except -1:

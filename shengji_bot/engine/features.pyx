@@ -20,7 +20,7 @@ import numpy as np
 from libc.stdint cimport int8_t
 from libc.string cimport memset
 
-from shengji_bot.engine.game cimport BURY, CALL, DRAW, Table, attack_points
+from shengji_bot.engine.game cimport BURY, CALL, DRAW, Table, attack_points, friends
 from shengji_bot.engine.moves cimport others_void, unseen_cards
 from shengji_bot.engine.rules cimport (
     MAXI,
@@ -87,6 +87,28 @@ cdef inline void _thermo(View* V, uint8_t* counts, int planes, uint8_t* x) noexc
             x[k * SLOTS + V.slot[c]] = ONE
 
 
+cdef inline void _fourth(View* V, uint8_t* counts, uint8_t* x) noexcept nogil:
+    cdef int c
+    for c in range(NCARD):
+        if counts[c] > 3:
+            x[V.slot[c]] = ONE
+
+
+cdef void _house(Round* R, uint8_t* x) noexcept nogil:
+    """The house rules that matter once trumps are known: 10 features."""
+    cdef int named = R.H.friends if R.H.friends else friends(R.n)
+    x[0] = _q(named, 2) if R.ff else 0
+    x[1] = _q(R.ksize, 10)
+    x[2] = _flag(R.H.power)
+    x[3] = _flag(R.H.throw_penalty)
+    x[4] = _flag(R.H.bonus and R.ff)
+    x[5] = _flag(R.H.uncapped)
+    x[6] = _flag(R.H.single_join and R.ff)
+    x[7] = _flag(R.H.friend_cards == 1 and R.ff)
+    x[8] = _flag(R.rank == 13)
+    x[9] = _flag(R.H.first_bidder)
+
+
 cdef inline void _plane(View* V, Play* p, uint8_t* x) noexcept nogil:
     cdef int i
     for i in range(p.n):
@@ -108,6 +130,7 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
     cdef int8_t cnt[MAXI]
     cdef int i, s, k, es, v, open_calls, own, others, hidden, step = 20 * R.d
     cdef int rel[3]
+    cdef uint8_t* last = x + PLAY_STATE_3
     memset(x, 0, PLAY_STATE)
     _make_view(T, R.hand[seat], V)
     unseen_cards(R, seat, tier, C.unseen)
@@ -250,6 +273,12 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
                     x[SLOTS + V.slot[i]] = _q(R.known[s][i], 2)
             x += 2 * SLOTS
 
+    # -- house rules (tier 1) and fourth copies --
+    _house(R, last)
+    _fourth(V, R.hand[seat], last + 16)
+    if tier >= 4:
+        _fourth(V, C.unseen, last + 16 + SLOTS)
+
 
 cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexcept nogil:
     cdef Trump* T = &R.T
@@ -271,6 +300,7 @@ cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexc
         big = max(big, T.pos[c])
         trumps += T.es[c] == TRUMP
     _thermo(&C.V, counts, 3, x)
+    _fourth(&C.V, counts, x + PLAY_ACTION_3)
     x += 3 * SLOTS
     for c in range(NCARD):
         # Breaking up a pair (or more) that stays partly in hand.
@@ -344,10 +374,22 @@ cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil
 # ----------------------------------------------------------- bidding, kitty, friends
 
 cdef void _encode_setup(Round* R, int seat, Trump* T, View* V, uint8_t* x) noexcept nogil:
-    """Hand under trump T, and the table. Uses the first 3 * SLOTS + 60 features."""
+    """Hand under trump T, and the table: the first 3 * SLOTS + 60 features and the last block."""
     cdef int8_t cnt[MAXI]
     cdef int es, i, v, pairs, runs
-    cdef int8_t was
+    cdef uint8_t* last = x + SETUP_DIM_3
+    _house(R, last)
+    last[10] = _flag(R.H.bidding == 1)
+    last[11] = _flag(R.H.bidding == 2)
+    last[12] = _flag(R.H.joker_bids == 1)
+    last[13] = _flag(R.H.joker_bids == 2)
+    last[14] = _flag(R.H.joker_bids == 3)
+    last[15] = _flag(R.H.reinforce == 1)
+    last[16] = _flag(R.H.reinforce == 2)
+    last[17] = _flag(R.H.kitty_bid == 1)
+    last[18] = _flag(R.H.friend_cards == 2 and R.ff)
+    last[19] = _flag(R.H.friend_cards == 3 and R.ff)
+    _fourth(V, R.hand[seat], last + 24)
     _thermo(V, R.hand[seat], 3, x)
     x += 3 * SLOTS
     x[T.rank] = ONE
@@ -447,6 +489,7 @@ cdef void encode_call(Round* R, int card, int skip, uint8_t* x) noexcept nogil:
 
 DIMS = {"play_state": PLAY_STATE, "play_action": PLAY_ACTION, "setup": SETUP_DIM, "one": ONE}
 BELIEF_DIMS = (SLOTS, HOLDERS)
+DIMS_3 = {"play_state": PLAY_STATE_3, "play_action": PLAY_ACTION_3, "setup": SETUP_DIM_3}
 
 
 def state_features(Table table, int seat, int tier):

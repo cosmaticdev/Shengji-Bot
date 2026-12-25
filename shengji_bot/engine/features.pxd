@@ -7,9 +7,14 @@ cdef enum:
     ONE = 100           # features are bytes; this one stands for 1.0
     SLOTS = 58          # cards after relabelling suits (see View)
     MEMORY = 5          # other players whose cards tier 5 remembers one by one
-    PLAY_STATE = 1352
-    PLAY_ACTION = 204
-    SETUP_DIM = 433
+    # Each of these three ends with a block about house rules and fourth copies of cards.
+    # Models from before it existed have zeros there, see shengji_bot/model.py.
+    PLAY_STATE_3 = 1352
+    PLAY_ACTION_3 = 204
+    SETUP_DIM_3 = 433
+    PLAY_STATE = PLAY_STATE_3 + 16 + 2 * SLOTS
+    PLAY_ACTION = PLAY_ACTION_3 + SLOTS
+    SETUP_DIM = SETUP_DIM_3 + 24 + SLOTS
     HOLDERS = MEMORY + 1        # the next players, then the kitty
     BELIEF = SLOTS * HOLDERS
 

@@ -204,6 +204,6 @@ def test_opening_round_ends_even_if_nobody_ever_bids():
 
 
 def test_bad_setups_are_rejected():
-    for kw in ({"players": 5}, {"players": 9}, {"decks": 1}, {"rank": 13}, {"landlord": 4}):
+    for kw in ({"players": 5}, {"players": 9}, {"decks": 1}, {"rank": 14}, {"landlord": 4}):
         with pytest.raises(ValueError):
             Table(**kw)

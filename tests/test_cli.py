@@ -5,6 +5,7 @@ from shengji_bot import evaluate
 from shengji_bot.cards import name, names, parse
 from shengji_bot.cli import main, parse_format, parse_time
 from shengji_bot.engine.agent import Agent, Player
+from shengji_bot.house import SITE
 from shengji_bot.match import ACE, Match
 from shengji_bot.model import BUNDLED
 from shengji_bot.play import Terminal
@@ -19,7 +20,7 @@ def test_card_names_round_trip():
 
 
 def test_match_runs_to_the_end():
-    for kw in ({}, {"players": 5, "finding_friends": True}):
+    for kw in ({}, {"players": 5, "finding_friends": True}, {"house": SITE}):
         match, player, rounds = Match(**kw), Player(Agent("rules"), 1), 0
         while not match.winners:
             table = match.deal(seed=rounds)
@@ -28,7 +29,8 @@ def test_match_runs_to_the_end():
             match.score(table)
             rounds += 1
             assert rounds < 500
-        assert all(match.ranks[w] == ACE for w in match.winners)
+        last = ACE + 1 if "house" in kw else ACE  # the online game goes on to no-trump
+        assert match.last == last and all(match.ranks[w] == last for w in match.winners)
 
 
 def test_a_person_can_play(capsys):

@@ -11,6 +11,7 @@ import numpy as np
 
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.house import HouseRules
 from shengji_bot.model import BUNDLED, available, load_model
 
 
@@ -29,6 +30,13 @@ def parse_format(text: str) -> tuple[int, int, int]:
     if key[0] % 2 and not key[2]:
         raise argparse.ArgumentTypeError("an odd number of players needs -ff")
     return key
+
+
+def parse_house(text: str) -> HouseRules | str:
+    try:
+        return "mixed" if text == "mixed" else HouseRules.parse(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def parse_time(text: str) -> float:
@@ -70,6 +78,7 @@ def cmd_train(args) -> int:
     config = Config(
         population=args.population, rounds=args.rounds, device=args.device, seed=args.seed
     )
+    config.house = args.house
     if args.format:
         config.formats = {f: 1.0 for f in args.format}
     stop = Stop(args.generations, args.time, args.total_rounds)
@@ -105,6 +114,9 @@ def entrant(name: str, models) -> Agent:
     return Agent(name) if name in ("random", "rules") else load_model(name, models).agent()
 
 
+HOUSE_HELP = "page, site or mixed; or changes to them such as site,friends=2,power"
+
+
 def format_name(key: tuple[int, int, int]) -> str:
     return f"{key[0]}p{key[1]}d{'-ff' if key[2] else ''}"
 
@@ -123,7 +135,7 @@ def cmd_compare(args) -> int:
             print(f"\r{v.total.rounds:,} rounds: {v.total}", end=" ", file=sys.stderr, flush=True)
 
     v = evaluate.settle(
-        *agents, formats=formats, rounds=args.rounds,
+        *agents, formats=formats, house=args.house, rounds=args.rounds,
         seconds=args.time, seed=args.seed, early=not args.full, progress=progress,
     )  # fmt: skip
     if sys.stderr.isatty():
@@ -167,6 +179,7 @@ def cmd_tournament(args) -> int:
                     args.rounds,
                     seed=args.seed,
                     formats=formats,
+                    house=args.house,
                     pool=pool,
                 )
                 wins[j, i], wins[i, j] = score.win_rate, 1 - score.win_rate
@@ -194,7 +207,16 @@ def cmd_play(args) -> int:
     seats = args.bots * (players - 1) if len(args.bots) == 1 else args.bots
     bots = [agents[n] for n in seats]
     adviser = agents[args.hints or args.bots[0]]
-    Terminal(bots, players, decks, bool(ff), args.seed, adviser=adviser).run()
+    if args.house == "mixed":
+        raise SystemExit("choose fixed house rules to play by")
+    try:
+        game = Terminal(
+            bots, players, decks, bool(ff), args.seed, adviser=adviser, house=args.house
+        )
+        game.match.deal(0)  # complains if the rules do not fit the table
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    game.run()
     return 0
 
 
@@ -252,6 +274,7 @@ def main(argv=None) -> int:
     p.add_argument("--against", nargs="+", default=(), metavar="MODEL", help="extra opponents")
     p.add_argument("--start-from", metavar="RUN", help="begin with another run's population")
     p.add_argument("--format", type=parse_format, nargs="+", help="e.g. 4p2d 5p2d-ff")
+    p.add_argument("--house", type=parse_house, default="mixed", help=HOUSE_HELP)
     p.add_argument("--device", default="auto", help="default: any working GPU, else cpu")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--runs", type=Path, default=Path("runs"), help="checkpoints and history")
@@ -267,11 +290,13 @@ def main(argv=None) -> int:
     kind = p.add_mutually_exclusive_group()
     kind.add_argument("--format", type=parse_format, nargs="+", default=[(4, 2, 0)])
     kind.add_argument("--every-format", action="store_true", help="all players and decks")
+    p.add_argument("--house", type=parse_house, default="page", help=HOUSE_HELP)
     p.add_argument("--seed", type=int, default=0)
 
     p = command("tournament", cmd_tournament, "Rank bots against each other.")
     p.add_argument("players", nargs="*", help="models, 'rules' or 'random' (default: all)")
     p.add_argument("--rounds", type=positive, default=1000, help="rounds per pairing")
+    p.add_argument("--house", type=parse_house, default="page", help=HOUSE_HELP)
     p.add_argument("--format", type=parse_format, default=(4, 2, 0))
     p.add_argument("--seed", type=int, default=0)
 
@@ -279,6 +304,7 @@ def main(argv=None) -> int:
     p.add_argument("bots", nargs="+", help="one model, or one per bot")
     p.add_argument("--hints", metavar="MODEL", help="who answers `hint` (default: the first bot)")
     p.add_argument("--format", type=parse_format, default=(4, 2, 0))
+    p.add_argument("--house", type=parse_house, default="page", help=HOUSE_HELP)
     p.add_argument("--seed", type=int)
 
     p = command("bench", cmd_bench, "Measure self-play speed.")

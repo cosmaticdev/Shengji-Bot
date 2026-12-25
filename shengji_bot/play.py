@@ -2,6 +2,7 @@
 
 from shengji_bot.cards import RANKS, SUITS, name, names, parse_many
 from shengji_bot.engine.agent import Player
+from shengji_bot.house import PAGE
 from shengji_bot.match import Match
 
 HELP = """Cards are written rank then suit letter: 10h, Ks, 5d, Ac; jokers are sj and bj.
@@ -37,12 +38,17 @@ def show_hand(table, seat) -> str:
     return "   ".join(parts)
 
 
+def rank_name(rank):
+    return RANKS[rank] if rank < len(RANKS) else "no-trump"
+
+
 class Terminal:
     def __init__(
-        self, bots, players=4, decks=2, finding_friends=False, seed=None, ask=input, adviser=None
-    ):
+        self, bots, players=4, decks=2, finding_friends=False, seed=None, ask=input, adviser=None,
+        house=PAGE,
+    ):  # fmt: skip
         """bots[i] is the Agent in seat i + 1; you sit in seat 0. The adviser gives hints."""
-        self.match = Match(players, decks, finding_friends)
+        self.match = Match(players, decks, finding_friends, house)
         self.seed = seed
         self.players = {
             i + 1: Player(b, None if seed is None else seed + i) for i, b in enumerate(bots)
@@ -116,13 +122,14 @@ class Terminal:
         table = self.match.deal(self.seed)
         if self.seed is not None:
             self.seed += 1
-        print(f"\n=== New round, trump rank {RANKS[table.rank]} ===")
+        print(f"\n=== New round, trump rank {rank_name(table.rank)} ===")
         phase, captured = "draw", 0
         while table.phase != "done":
             seat, before = table.turn, table.phase
             if before != phase and phase == "draw":
                 suit = "no trump" if table.trump_suit is None else SUITS[table.trump_suit]
-                print(f"\nTrump is {RANKS[table.rank]} {suit}; {self.who(table.landlord)} lead(s).")
+                lead = self.who(table.landlord)
+                print(f"\nTrump is {rank_name(table.rank)} {suit}; {lead} lead(s).")
             phase = before
             if before == "play" and not table.trick:
                 print(f"\n-- attackers have {table.attack_points} --")
@@ -146,7 +153,7 @@ class Terminal:
         print(f"\nKitty: {names(table.kitty())} (worth {result['kitty_bonus']} to the attackers)")
         print(f"The {side} win with {result['attack_points']} attacking points.")
         self.match.score(table)
-        ranks = (f"{self.who(s)} {RANKS[r]}" for s, r in enumerate(self.match.ranks))
+        ranks = (f"{self.who(s)} {rank_name(r)}" for s, r in enumerate(self.match.ranks))
         print("Ranks: " + ", ".join(ranks))
 
     def run(self):

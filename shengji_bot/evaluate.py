@@ -9,13 +9,18 @@ from dataclasses import dataclass
 import numpy as np
 
 from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.house import COLUMNS, PAGE, SITE, HouseRules, random_rules
 
 # (players, decks, finding friends): share of rounds.
 STANDARD = {(4, 2, 0): 1.0}
-MIXED = {(4, 2, 0): 0.76, (5, 2, 1): 0.12, (6, 3, 0): 0.12}
 # Everything the engine can deal: 4-8 players, 2-4 decks, fixed teams or finding friends.
 EVERY = {
     (n, d, ff): 1.0 for n in range(4, 9) for d in (2, 3, 4) for ff in (0, 1) if ff or n % 2 == 0
+}
+# For training: all of them, the common game most, and usual numbers of decks more than others.
+MIXED = {
+    (n, d, ff): 8.0 if (n, d, ff) == (4, 2, 0) else 2.0 if d == n // 2 else 1.0
+    for n, d, ff in EVERY
 }
 
 
@@ -23,17 +28,34 @@ def threads() -> int:
     return os.cpu_count() or 1
 
 
-def sample_games(rng: np.random.Generator, n: int, formats=None) -> np.ndarray:
-    """Random rounds in the layout of engine.agent.GAME_FIELDS."""
+def sample_games(
+    rng: np.random.Generator, n: int, formats=None, house: HouseRules | str = PAGE
+) -> np.ndarray:
+    """Random rounds in the layout of engine.agent.GAME_FIELDS, with house rules.
+
+    house="mixed" plays half of them by the rules page, a quarter by the defaults of the
+    online game and a quarter by random house rules. Rounds that are not by the page may be
+    at the no-trump rank after ace.
+    """
     formats = formats or STANDARD
     kinds = np.array(list(formats), np.int64)
     share = np.array(list(formats.values()), float)
-    games = np.empty((n, 6), np.int64)
+    games = np.empty((n, 6 + COLUMNS), np.int64)
     games[:, :3] = kinds[rng.choice(len(kinds), n, p=share / share.sum())]
     games[:, 3] = rng.integers(0, 13, n)
     games[:, 4] = rng.integers(0, games[:, 0])
     games[rng.random(n) < 0.2, 4] = -1  # opening rounds, where the bid picks the landlord
     games[:, 5] = rng.integers(0, 2**62, n)
+    if house != "mixed":
+        games[:, 6:] = house.row()
+        if house != PAGE:
+            games[:, 3] = rng.integers(0, 14, n)
+        return games
+    kind = rng.choice(3, n, p=(0.5, 0.25, 0.25))
+    games[:, 6:] = np.array([PAGE.row(), SITE.row(), SITE.row()])[kind]
+    some = kind == 2
+    games[some, 6:] = random_rules(rng, games[some, 0], games[some, 1])
+    games[kind > 0, 3] = rng.integers(0, 14, int((kind > 0).sum()))
     return games
 
 
@@ -99,10 +121,12 @@ def score(u: np.ndarray, w: np.ndarray) -> Score:
     return Score(2 * len(u), 0.5 + w.mean() / 2, u.mean(), u.std(ddof=1) / math.sqrt(len(u)))
 
 
-def compare(a: Agent, b: Agent, rounds: int, *, seed: int = 0, formats=None, pool=None) -> Score:
+def compare(
+    a: Agent, b: Agent, rounds: int, *, seed: int = 0, formats=None, house=PAGE, pool=None
+) -> Score:
     """How a does against b over a fixed number of rounds."""
     rng = np.random.default_rng(seed)
-    deals = sample_games(rng, max(2, rounds // 2), formats)
+    deals = sample_games(rng, max(2, rounds // 2), formats, house)
     return score(*duel(a, b, deals, int(rng.integers(2**31)), pool))
 
 
@@ -122,7 +146,7 @@ class Verdict:
         return self.total.rounds >= 400 and abs(self.total.levels) > SURE * self.total.error
 
 
-def settle(a: Agent, b: Agent, *, formats=None, rounds=20_000, seconds=math.inf, seed=0,
+def settle(a: Agent, b: Agent, *, formats=None, house=PAGE, rounds=20_000, seconds=math.inf, seed=0,
            early=True, progress=None) -> Verdict:  # fmt: skip
     """Play until it is clear which agent is better, or a limit is reached.
 
@@ -137,7 +161,7 @@ def settle(a: Agent, b: Agent, *, formats=None, rounds=20_000, seconds=math.inf,
             began = time.monotonic()
             left = math.ceil((rounds / 2 - played) / len(kinds))
             size = max(2, min(size, left))
-            deals = np.concatenate([sample_games(rng, size, {k: 1.0}) for k in kinds])
+            deals = np.concatenate([sample_games(rng, size, {k: 1.0}, house) for k in kinds])
             # Mixed up, so that every thread gets slow and fast formats alike.
             order = rng.permutation(len(deals))
             back = np.argsort(order)

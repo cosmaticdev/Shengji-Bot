@@ -120,8 +120,8 @@ Over all tables and [house rules](#house-rules) together, the margins are smalle
 wins 52.0% of rounds against level 4, too close to call after 960 rounds.
 
 Training all five took about 45 minutes on an Apple M5 (10 cores, 16 GB). On that machine
-`shengji bench` measures 9,500 rounds per second for level 4 and 98,000 for the rule-based
-bot.
+`shengji bench` now measures 9,900 rounds per second for level 4 and 160,000 for the
+rule-based bot.
 
 ## Training your own
 
@@ -193,8 +193,8 @@ uv pip install -e '.[dev]' --torch-backend=auto
 So far this has only been run on an Apple M5; the others follow PyTorch's documentation.
 
 The GPU only does the learning. Self-play runs on the CPU at the same time, so both matter.
-For one step of level 6 on an Apple M5, self-play took 1.1 s, and learning took 1.4 s on the
-GPU or 5.0 s on the CPU. A faster GPU would therefore soon be waiting for self-play; more CPU
+For one step of level 6 on an Apple M5, self-play took 1.2 s, and learning took 1.3 s on the
+GPU or 6.2 s on the CPU. A faster GPU would therefore soon be waiting for self-play; more CPU
 cores help just as much. Small networks gain less.
 
 ### Weight files

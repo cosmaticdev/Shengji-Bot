@@ -73,8 +73,6 @@ ctypedef struct Cache:
 cdef Cache* cache_new() noexcept nogil
 cdef void cache_free(Cache* c) noexcept nogil
 cdef void trump_init(Trump* T, int rank, int suit) noexcept nogil
-cdef int card_points(int c) noexcept nogil
-cdef int suit_counts(Trump* T, uint8_t* hand, int es, int8_t* cnt) noexcept nogil
 cdef void play_counts(Play* p, uint8_t* out) noexcept nogil
 cdef int decompose(Trump* T, int es, int8_t* cnt, Format* f) noexcept nogil
 cdef int format_from_play(Trump* T, Play* p, Format* f) noexcept nogil
@@ -85,3 +83,22 @@ cdef bint is_legal_follow(Cache* cache, Trump* T, uint8_t* hand, Format* f, Play
 cdef bint is_legal_lead(Trump* T, uint8_t* hand, Play* p) noexcept nogil
 cdef bint beats(Trump* T, Format* f, Format* win, Play* p, Format* out) noexcept nogil
 cdef bint unit_beatable(Trump* T, int es, int8_t* cnt, Unit* u) noexcept nogil
+
+
+# Called too often to be worth a function call from other modules.
+cdef inline int card_points(int c) noexcept nogil:
+    cdef int r
+    if c >= SMALL_JOKER:
+        return 0
+    r = c % 13
+    if r == 3:
+        return 5
+    return 10 if (r == 8 or r == 11) else 0
+
+
+cdef inline int suit_counts(Trump* T, uint8_t* hand, int es, int8_t* cnt) noexcept nogil:
+    cdef int i, total = 0
+    for i in range(T.n[es]):
+        cnt[i] = hand[T.order[es][i]]
+        total += cnt[i]
+    return total

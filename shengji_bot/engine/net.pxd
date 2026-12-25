@@ -19,6 +19,7 @@ cdef enum:
     MAXL = 6            # layers
     MAXH = 1024         # hidden units
     HEADS = 3
+    BATCH = 16          # rows finished together
 
 
 # Fully connected ReLU network. w[l] is (inputs, outputs), row major. The HEADS outputs of
@@ -30,9 +31,9 @@ ctypedef struct CNet:
     real* b[MAXL]
 
 
-cdef void net_begin(CNet* net, real* acc) noexcept nogil
-cdef void net_input(CNet* net, uint8_t* x, int offset, int n, real* acc) noexcept nogil
-cdef void net_finish(CNet* net, real* acc, float* out) noexcept nogil
+cdef void net_input(CNet* net, uint8_t* x, int offset, int n, const real* start,
+                    real* acc) noexcept nogil
+cdef void net_finish(CNet* net, real* acc, int n, float* out) noexcept nogil
 
 
 cdef class Net:

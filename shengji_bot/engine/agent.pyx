@@ -62,7 +62,16 @@ from shengji_bot.engine.game cimport (
     round_init,
 )
 from shengji_bot.engine.moves cimport MAXC, Moves, play_moves, unseen_cards
-from shengji_bot.engine.net cimport HEADS, MAXH, CNet, Net, net_begin, net_finish, net_input, real
+from shengji_bot.engine.net cimport (
+    BATCH,
+    HEADS,
+    MAXH,
+    CNet,
+    Net,
+    net_finish,
+    net_input,
+    real,
+)
 from shengji_bot.engine.rules cimport (
     MAXN,
     NCARD,
@@ -115,6 +124,7 @@ ctypedef struct Scratch:
     Context C
     float q[MAXC]
     real base[MAXH]
+    real acc[BATCH][MAXH]
     uint8_t state[PLAY_STATE]
     uint8_t action[MAXC][PLAY_ACTION]
     uint8_t setup[MAXO][SETUP_DIM]
@@ -260,27 +270,17 @@ cdef int _argmax(float* q, int n, Rng* g) noexcept nogil:
     return best
 
 
-cdef float _run(CAgent* A, CNet* net, uint8_t* x, int n) noexcept nogil:
-    cdef real acc[MAXH]
-    cdef float out[HEADS]
-    net_begin(net, acc)
-    net_input(net, x, 0, n, acc)
-    net_finish(net, acc, out)
-    return _value(A, out)
-
-
 cdef void _play_heads(Scratch* S, CAgent* A, int i, float* out) noexcept nogil:
     """The play network's outputs for candidate i of an encoded position."""
     cdef real acc[MAXH]
-    memcpy(acc, S.base, A.play.size[1] * sizeof(real))
-    net_input(A.play, S.action[i], PLAY_STATE, PLAY_ACTION, acc)
-    net_finish(A.play, acc, out)
+    net_input(A.play, S.action[i], PLAY_STATE, PLAY_ACTION, S.base, acc)
+    net_finish(A.play, acc, 1, out)
 
 
 cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
     """List candidate plays in S.M and score them in S.q."""
-    cdef int i, seat = R.turn
-    cdef float out[HEADS]
+    cdef int i, k, at, seat = R.turn
+    cdef float out[BATCH][HEADS]
     play_moves(S.cache, R, seat, A.tier, &S.M)
     if S.M.n == 1:
         S.q[0] = 0
@@ -289,17 +289,23 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
         for i in range(S.M.n):
             S.q[i] = rnd_unit(g)
         return
-    encode_state(R, seat, A.tier, &S.C, S.state)
     if A.kind == RULES:
+        unseen_cards(R, seat, A.tier, S.C.unseen)
         for i in range(S.M.n):
             S.q[i] = _rule_play(R, seat, &S.C, &S.M.p[i])
         return
-    net_begin(A.play, S.base)
-    net_input(A.play, S.state, 0, PLAY_STATE, S.base)
-    for i in range(S.M.n):
-        encode_play(R, seat, &S.C, &S.M.p[i], S.action[i])
-        _play_heads(S, A, i, out)
-        S.q[i] = _value(A, out)
+    encode_state(R, seat, A.tier, &S.C, S.state)
+    net_input(A.play, S.state, 0, PLAY_STATE, NULL, S.base)
+    at = 0
+    while at < S.M.n:
+        k = min(BATCH, S.M.n - at)
+        for i in range(k):
+            encode_play(R, seat, &S.C, &S.M.p[at + i], S.action[at + i])
+            net_input(A.play, S.action[at + i], PLAY_STATE, PLAY_ACTION, S.base, S.acc[i])
+        net_finish(A.play, S.acc[0], k, out[0])
+        for i in range(k):
+            S.q[at + i] = _value(A, out[i])
+        at += BATCH
 
 
 cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
@@ -326,12 +332,20 @@ cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
 cdef int _pick_setup(Scratch* S, int n, CAgent* A, Rng* g, Tape* tape,
                      int seat) noexcept nogil:
     """Choose among n encoded set-up options (S.q is already set for rule-based agents)."""
-    cdef int i, k
+    cdef int i, k, at
+    cdef float out[BATCH][HEADS]
     if n == 1:
         return 0
     if A.kind == NET:
-        for i in range(n):
-            S.q[i] = _run(A, A.setup, S.setup[i], SETUP_DIM)
+        at = 0
+        while at < n:
+            k = min(BATCH, n - at)
+            for i in range(k):
+                net_input(A.setup, S.setup[at + i], 0, SETUP_DIM, NULL, S.acc[i])
+            net_finish(A.setup, S.acc[0], k, out[0])
+            for i in range(k):
+                S.q[at + i] = _value(A, out[i])
+            at += BATCH
     elif A.kind == RANDOM:
         for i in range(n):
             S.q[i] = rnd_unit(g)
@@ -430,9 +444,8 @@ cdef void _guess_holders(Scratch* S, Round* R, CAgent* A) noexcept nogil:
     cdef double total
     cdef float* z
     cdef int c, k, s, me = R.turn
-    net_begin(A.belief, acc)
-    net_input(A.belief, S.state, 0, PLAY_STATE, acc)
-    net_finish(A.belief, acc, S.logit)
+    net_input(A.belief, S.state, 0, PLAY_STATE, NULL, acc)
+    net_finish(A.belief, acc, 1, S.logit)
     for c in range(NCARD):
         z = S.logit + S.C.V.slot[c] * HOLDERS
         for s in range(R.n + 1):

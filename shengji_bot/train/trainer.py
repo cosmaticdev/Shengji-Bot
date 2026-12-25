@@ -194,13 +194,16 @@ class Trainer:
         total = torch.zeros(size, device=self.device)
         for i in range(0, need, batch):
             at = picks[:, i : i + batch]
-            total += net.step(x[at], y[at], lr)
+            # Much faster than x[at] on some GPUs.
+            rows, answers = (t.index_select(0, at.flatten()).unflatten(0, at.shape) for t in (x, y))
+            total += net.step(rows, answers, lr)
         return float(total.mean() / steps)
 
     def learn_belief(self, deals: list[np.ndarray], decay: float) -> float:
         """Show the belief network where the unseen cards really were."""
         rows = torch.from_numpy(np.concatenate(deals)).to(self.device)
-        batches = rows[torch.randperm(len(rows), device=self.device)].split(self.cfg.batch)
+        order = torch.randperm(len(rows), device=self.device)
+        batches = rows.index_select(0, order).split(self.cfg.batch)
         lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32, device=self.device)
         x, y = DIMS["play_state"], slice(DIMS["play_state"], None)
         losses = [self.belief.step(b[None, :, :x], b[None, :, y], lr) for b in batches]

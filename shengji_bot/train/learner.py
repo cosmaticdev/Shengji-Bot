@@ -109,23 +109,28 @@ class PopulationNet:
 
     def step(self, x, y, lr):
         """One Adam step on raw byte features. `lr` has one entry per member."""
-        loss = self.row_loss(self.forward(x.float() / DIMS["one"]), y).mean(dim=1)
+        x = (x.half() if self.half else x.float()) / DIMS["one"]
+        loss = self.row_loss(self.forward(x), y).mean(dim=1)
         grads = torch.autograd.grad(loss.sum() * SCALE, self.params)
         self.steps += 1
         t = self.steps
         b1, b2, keep = 0.9, 0.999, min(0.999, t / (t + 10))
         with torch.no_grad():
-            grads = [torch.nan_to_num(g / SCALE, 0.0, 0.0, 0.0) for g in grads]
-            norm = sum(g.square().sum(dim=(1, 2)) for g in grads).sqrt()
-            clip = (1.0 / (norm + 1e-6)).clamp(max=1.0).view(-1, 1, 1)
-            rate = lr.view(-1, 1, 1) / (1 - b1**t)
+            # On a GPU this costs as much as the backward pass, so passes over memory count.
+            for g in grads:
+                torch.nan_to_num_(g, 0.0, 0.0, 0.0)
+            norm = torch.stack([torch.linalg.vector_norm(g, dim=(1, 2)) for g in grads])
+            norm = torch.linalg.vector_norm(norm, dim=0) / SCALE
+            clip = (1.0 / (norm + 1e-6)).clamp(max=1.0).view(-1, 1, 1) / SCALE
+            fix = (1 - b2**t) ** 0.5
+            rate = lr.view(-1, 1, 1) * fix / (1 - b1**t)
             for p, g, m, v, a in zip(
                 self.params, grads, self.moment1, self.moment2, self.average, strict=True
             ):
-                g = g * clip
-                m.mul_(b1).add_(g, alpha=1 - b1)
+                g.mul_(clip)
+                m.lerp_(g, 1 - b1)
                 v.mul_(b2).addcmul_(g, g, value=1 - b2)
-                p.sub_(rate * m / ((v / (1 - b2**t)).sqrt() + 1e-8))
+                p.sub_(torch.div(m, v.sqrt().add_(1e-8 * fix)).mul_(rate))
                 a.lerp_(p, 1 - keep)
         return loss.detach()
 

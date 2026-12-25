@@ -39,9 +39,11 @@ def midgame(rng, seed, tricks=6, **kw):
     """A table some way into the play, with the seat to act free to choose."""
     table = Table(seed=seed, rank=rng.randrange(13), landlord=rng.randrange(4), **kw)
     player = Player(Agent("rules"), seed)
-    while table.phase != "play" or len(table.history) < tricks * 4 + seed % 4:
-        player.act(table)
-    while len(candidates(table)) == 1 and table.phase == "play":
+    while table.phase != "done" and (
+        table.phase != "play"
+        or len(table.history) < tricks * 4 + seed % 4
+        or len(candidates(table)) == 1
+    ):
         player.act(table)
     return table
 
@@ -122,6 +124,25 @@ def test_search_reads_nothing_hidden():
         assert Player(agent, 1).rank_plays(table) == Player(agent, 1).rank_plays(other)
 
 
+def test_sampled_deals_fit_what_is_known():
+    rng = random.Random(6)
+    true = guessed = 0
+    for seed in range(80):
+        table = midgame(rng, seed, tricks=seed % 12)
+        if table.phase != "play":
+            continue
+        me, player = table.turn, Player(Agent("rules"), seed)
+        for _ in range(5):
+            hands, kitty = player.sample_deal(table)
+            assert hands[me] == table.hand(me)
+            table.with_hidden(hands, kitty)  # raises unless it is a real rearrangement
+            if me != table.landlord:
+                guessed += sum(table.effective_suit(c) == 4 for c in kitty) / 5
+        if me != table.landlord:
+            true += sum(table.effective_suit(c) == 4 for c in table.kitty())
+    assert abs(guessed - true) < 40  # well under one buried trump per position
+
+
 def test_only_counting_tiers_use_played_cards():
     """Below tier 4, a position must look the same whatever was played earlier."""
     rng = random.Random(2)
@@ -194,5 +215,7 @@ def test_bad_agents_are_rejected():
         net_agent(tier=3, worlds=8)
     with pytest.raises(ValueError):
         Agent("net")
+    with pytest.raises(ValueError):
+        Agent("rules", goal=(1.0,))
     with pytest.raises(ValueError):
         run_rounds([Agent("rules")], games(1), seats(1), 0)

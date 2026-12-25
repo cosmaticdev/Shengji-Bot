@@ -74,6 +74,7 @@ cdef enum:
     RULES = 2
     PLAY_DIM = PLAY_STATE + PLAY_ACTION
     MAXO = 64           # options in one bidding, burying or calling decision
+    DEALT = 255
 
 
 ctypedef struct CAgent:
@@ -360,6 +361,10 @@ cdef void choose_call(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, int* 
 
 # ----------------------------------------------------------------------------- search
 
+cdef inline double _bury_odds(Round* R, int c) noexcept nogil:
+    return 0.02 if R.T.es[c] == TRUMP else 0.3 if card_points(c) else 1.0
+
+
 cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept nogil:
     """Copy R into W with the unseen cards dealt at random.
 
@@ -412,7 +417,36 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
         t = tight[i]
         tight[i] = tight[j]
         tight[j] = t
-    # Cards with the fewest possible holders first.
+    # The kitty first. Dealt like another hand it would soak up trumps late in the
+    # round, but landlords rarely bury trumps and avoid burying points.
+    if me != R.landlord:
+        for i in range(n):
+            if strict and tight[i] == 1:  # nobody else can hold this card
+                if cap[R.n] == 0:
+                    return False
+                W.kitty[cards[i]] += 1
+                cap[R.n] -= 1
+                tight[i] = DEALT
+        while cap[R.n]:
+            total = 0
+            for i in range(n):
+                if tight[i] != DEALT:
+                    total += _bury_odds(R, cards[i])
+            roll = rnd_unit(g) * total
+            j = -1
+            for i in range(n):
+                if tight[i] == DEALT:
+                    continue
+                j = i
+                roll -= _bury_odds(R, cards[i])
+                if roll < 0:
+                    break
+            if j < 0:
+                return False
+            W.kitty[cards[j]] += 1
+            cap[R.n] -= 1
+            tight[j] = DEALT
+    # Then the hands, cards with the fewest possible holders first.
     for k in range(MAXN + 2):
         for i in range(n):
             if tight[i] != k:
@@ -420,15 +454,9 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
             c = cards[i]
             es = R.T.es[c]
             total = 0
-            for s in range(holders):
+            for s in range(R.n):
                 w[s] = cap[s]
-                if s == R.n:
-                    # Landlords rarely bury trumps, and avoid burying points.
-                    if es == TRUMP:
-                        w[s] *= 0.1
-                    elif card_points(c):
-                        w[s] *= 0.4
-                elif strict and (R.voids[s][es] or (R.nopair[s][es] and W.hand[s][c])):
+                if strict and (R.voids[s][es] or (R.nopair[s][es] and W.hand[s][c])):
                     w[s] = 0
                 total += w[s]
             if total <= 0:
@@ -436,7 +464,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
                     return False
                 continue
             roll = rnd_unit(g) * total
-            for s in range(holders):
+            for s in range(R.n):
                 if w[s] <= 0:
                     continue
                 j = s
@@ -444,10 +472,7 @@ cdef bint _deal_world(Round* R, int me, Rng* g, bint strict, Round* W) noexcept 
                 if roll < 0:
                     break
             cap[j] -= 1
-            if j == R.n:
-                W.kitty[c] += 1
-            else:
-                W.hand[j][c] += 1
+            W.hand[j][c] += 1
     return True
 
 
@@ -552,8 +577,7 @@ cdef class Agent:
         self.c.kind = kinds[kind]
         self.c.tier = tier
         self.c.eps = eps
-        for i in range(3):
-            self.c.goal[i] = goal[i]
+        self.c.goal[0], self.c.goal[1], self.c.goal[2] = goal
         self.c.worlds = worlds
         self.c.width = width
         self.c.slot = slot
@@ -628,10 +652,10 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         _scratch_free(S2)
         free(R)
         raise MemoryError
-    for i in range(n):
-        pool[i] = (<Agent?>agents[i]).c
     g.s = seed
     try:
+        for i in range(n):
+            pool[i] = (<Agent?>agents[i]).c
         with nogil:
             for i in range(n_games):
                 deal.s = games[i, 5]
@@ -675,6 +699,18 @@ cdef class Player:
     def __init__(self, Agent agent not None, seed=None):
         self.agent = agent
         self.g.s = secrets.randbits(63) if seed is None else seed & (2**63 - 1)
+
+    def sample_deal(self, Table table):
+        """One guess at the hidden cards, as search makes them: (hands, kitty)."""
+        cdef Round W
+        cdef int t, s, c
+        if table.R.phase != PLAY:
+            raise ValueError("not in the play phase")
+        for t in range(9):
+            if _deal_world(&table.R, table.R.turn, &self.g, t < 8, &W):
+                break
+        hands = [[c for c in range(NCARD) for _ in range(W.hand[s][c])] for s in range(W.n)]
+        return hands, [c for c in range(NCARD) for _ in range(W.kitty[c])]
 
     def rank_plays(self, Table table):
         """[(cards, value)] for the seat to act, best first."""

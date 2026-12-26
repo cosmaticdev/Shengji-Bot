@@ -13,7 +13,6 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +25,7 @@ from shengji_bot.house import HouseRules
 from shengji_bot.model import UNTITLED, Model
 from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
+from shengji_bot.train.view import PlainView, Run
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
@@ -92,20 +92,20 @@ class Config:
     threads: int = 0  # 0: one per CPU core
 
 
-say = partial(print, flush=True)
-
-
 class CheckpointError(ValueError):
     """A saved run does not fit the requested settings."""
 
 
 class Trainer:
-    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), log=say):
-        self.spec, self.cfg, self.stop, self.log = spec, config, stop, log
+    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), view=None):
+        self.spec, self.cfg, self.stop = spec, config, stop
+        self.view = view or PlainView()
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = pick_device(config.device)
-        log(f"{spec.name}: learning on {describe(self.device)}")
+        about = describe(self.device)
+        self.view.say(f"{spec.name}: learning on {about}")
+        self.shown = Run(spec.name, "" if spec.title == UNTITLED else spec.title, about)
         self.rng = np.random.default_rng(config.seed)
         torch.manual_seed(config.seed)
         members = config.population
@@ -141,7 +141,7 @@ class Trainer:
 
     # -- self-play --
 
-    def lineups(self, n: int, players: np.ndarray, opponents: int) -> np.ndarray:
+    def lineups(self, n: int, opponents: int) -> np.ndarray:
         """Agents 0..population-1 are learners; the league follows."""
         size = self.cfg.population
         me = (np.arange(n) + self.rng.integers(size)) % size
@@ -156,7 +156,7 @@ class Trainer:
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
         games = evaluate.sample_games(self.rng, rounds, self.cfg.formats, self.cfg.house)
-        seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
+        seats = self.lineups(rounds, len(agents) - self.cfg.population)
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
         deals = 8 * step if self.belief else 0
@@ -244,20 +244,38 @@ class Trainer:
 
     def run(self) -> Model:
         workers = self.cfg.threads or evaluate.threads()
+        path = self.run_dir / "history.jsonl"
         if self.generation == 0:
-            (self.run_dir / "history.jsonl").unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+        if path.exists():
+            saved = map(json.loads, path.read_text().splitlines())
+            self.shown.history = [h for h in saved if h["generation"] <= self.generation]
+        self.show("starting")
+        self.view.start(self.shown)
         with ThreadPoolExecutor(workers) as pool:
             while self.progress() < 1:
                 self.one_generation(pool)
                 self.save()
+            self.show("choosing the best", 0.99)
             return self.champion(pool)
+
+    def show(self, phase: str, step: float = 0, rounds: int = 0, seconds: float = 0) -> None:
+        """Update what the view shows, `rounds` and `seconds` into a generation."""
+        shown = self.shown
+        shown.phase, shown.step = phase, step
+        shown.progress, shown.seconds = self.progress(rounds, seconds), self.seconds + seconds
+        if self.stop.generations and shown.progress < 1:
+            within = (self.generation + step) / self.stop.generations
+            shown.progress = max(shown.progress, min(within, 0.999))
+        if rounds:
+            shown.speed = rounds / max(seconds, 1e-3)
 
     def progress(self, rounds: int = 0, seconds: float = 0) -> float:
         """How far training is, counting work done since the last generation ended."""
         return self.stop.progress(self.generation, self.seconds + seconds, self.rounds + rounds)
 
     def one_generation(self, pool) -> None:
-        start, size, before = time.monotonic(), self.cfg.population, self.progress()
+        start, before = time.monotonic(), self.progress()
         league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
         pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
         losses, guesses, waiting, played = [], [], None, 0
@@ -284,9 +302,14 @@ class Trainer:
                 break
             waiting = upcoming
             played += 1
+            spent = time.monotonic() - start
+            self.show(
+                "playing and learning", 0.95 * played / pulses, played * self.cfg.pulse, spent
+            )
         self.rounds += played * self.cfg.pulse
 
         models = self.models(True)
+        self.shown.phase, self.shown.step = "ranking the population", 0.97
         self.fitness, error = self.tournament(
             [m.agent(search=False) for m in models] + league, pool
         )
@@ -294,7 +317,7 @@ class Trainer:
         rules = evaluate.compare(
             models[best].agent(search=False), self.fixed[0], 2_000, seed=1, pool=pool
         )
-        champion_genes = self.genes[best].dump()
+        genes = [g.dump() for g in self.genes]
         self.generation += 1
         seconds = time.monotonic() - start
         self.seconds += seconds
@@ -314,21 +337,20 @@ class Trainer:
             "fitness": [round(float(f), 3) for f in self.fitness],
             "error": round(error, 3),
             "best": best,
-            "genes": champion_genes,
+            "genes": genes[best],
+            "members": genes,
             "replaced": replaced,
             "vs_rules": {"levels": round(float(rules.levels), 3),
                          "win_rate": round(float(rules.win_rate), 3)},
             "seconds": round(seconds, 1),
+            "progress": round(after, 4),
+            "title": self.shown.title,
         }  # fmt: skip
         with (self.run_dir / "history.jsonl").open("a") as f:
             f.write(json.dumps(entry) + "\n")
-        self.log(
-            f"{self.spec.name} gen {self.generation:3d} ({min(after, 1):4.0%})"
-            f"  loss {entry['loss']:.3f}"
-            f"  fitness {self.fitness.min():+.2f}..{self.fitness.max():+.2f}"
-            f"  vs rules {rules.levels:+.2f} ({rules.win_rate:.0%})"
-            f"  replaced {len(replaced)}/{size}  {entry['seconds']:.0f}s"
-        )
+        self.shown.history.append(entry)
+        self.show("saving")
+        self.view.generation(self.shown)
 
     def champion(self, pool) -> Model:
         """The best member after a longer final tournament."""
@@ -435,23 +457,27 @@ def train(
     league: Sequence[Model] = (),
     start_from: str | None = None,
     fresh: bool = False,
-    log=say,
+    log=None,
+    view: PlainView | None = None,
 ) -> Model:
     """Train until `stop`, keep the champion in `out`, and return it.
 
     A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
-    can start from the final population of another one with networks no wider.
+    can start from the final population of another one with networks no wider. `view` shows
+    the progress; by default that is a line per generation, printed or passed to `log`.
     """
     opponents = [m.agent(search=False) for m in league]
-    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, log)
+    view = view or PlainView(log)
+    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, view)
     if not fresh and trainer.resume():
-        log(f"{spec.name}: continuing after generation {trainer.generation}")
+        view.say(f"{spec.name}: continuing after generation {trainer.generation}")
         if trainer.progress() >= 1:
-            log(f"{spec.name}: already trained this far; raise the limit to train further")
+            view.say(f"{spec.name}: already trained this far; raise the limit to train further")
     elif start_from:
         trainer.inherit(Path(runs) / start_from)
-        log(f"{spec.name}: starting from the population of {start_from}")
-    model = trainer.run()
+        view.say(f"{spec.name}: starting from the population of {start_from}")
+    with view:
+        model = trainer.run()
     model.save(out)
-    log(model.summary(out))
+    view.say(model.summary(out))
     return model

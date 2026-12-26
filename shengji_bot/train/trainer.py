@@ -1,7 +1,8 @@
 """The training loop.
 
 Each generation:
-  1. self-play: members play each other, themselves and a league of fixed opponents;
+  1. self-play: members play each other, themselves and a league of outsiders, who are now
+     and then their partners as well;
   2. learning: every member regresses the outcome of its own decisions (deep Monte
      Carlo control: act greedily on the value estimate, explore a little, repeat);
   3. a tournament on duplicate deals measures fitness in levels per round;
@@ -18,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from shengji_bot import evaluate
+from shengji_bot import evaluate, styles
 from shengji_bot.engine.agent import SEATS, Agent, run_rounds
 from shengji_bot.engine.features import DIMS
 from shengji_bot.house import HouseRules
@@ -78,8 +79,10 @@ class Config:
     reuse: float = 2.0  # times each recorded decision is learnt from, on average
     chunk: int = 100  # self-play rounds per task
     pulse: int = 4_000  # rounds between weight updates sent to self-play
-    league_share: float = 0.2  # rounds against fixed opponents
-    mirror_share: float = 0.4  # rounds of a member against itself
+    league_share: float = 0.3  # rounds against the league
+    mirror_share: float = 0.3  # rounds of a member against itself
+    mixed_share: float = 0.15  # rounds among the league, with partners from it as well
+    styles: int = 4  # league players with a random way of playing, new in every generation
     snapshots: int = 4  # own past champions kept in the league
     eval_rounds: int = 1_500  # tournament rounds per member and generation
     share_data: bool = False  # members also learn from each other's decisions
@@ -119,7 +122,8 @@ class Trainer:
                 1, DIMS["play_state"], spec.belief_hidden, self.device, kind="belief"
             )
         self.genes = [Genes.random(self.rng) for _ in range(members)]
-        self.fixed = [Agent("rules"), *league]  # opponents that never change
+        # Opponents that never change. The first two did not learn from self-play.
+        self.fixed = [Agent("rules"), styles.trained(), *league]
         self.snapshots: list[Model] = []
         self.generation = 0
         self.rounds = 0
@@ -139,20 +143,34 @@ class Trainer:
             for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
 
+    def league(self) -> list[Agent]:
+        """Everybody outside the population that members play with."""
+        return [
+            *self.fixed,
+            *(styles.random_style(self.rng) for _ in range(self.cfg.styles)),
+            *(m.agent(search=False) for m in self.snapshots),
+        ]
+
     # -- self-play --
 
     def lineups(self, n: int, opponents: int) -> np.ndarray:
         """Agents 0..population-1 are learners; the league follows."""
         size = self.cfg.population
         me = (np.arange(n) + self.rng.integers(size)) % size
-        roll = self.rng.random(n)
+        roll, cfg = self.rng.random(n), self.cfg
         them = self.rng.integers(0, size, n)
-        them = np.where(roll < self.cfg.mirror_share, me, them)
-        outside = roll > 1 - self.cfg.league_share
+        them = np.where(roll < cfg.mirror_share, me, them)
+        outside = roll > 1 - cfg.league_share
         them = np.where(outside, size + self.rng.integers(0, opponents, n), them)
         swap = self.rng.random(n) < 0.5
         odd = np.arange(SEATS) % 2 == 1
-        return np.where(odd ^ swap[:, None], them[:, None], me[:, None]).astype(np.int32)
+        seats = np.where(odd ^ swap[:, None], them[:, None], me[:, None])
+        # Habits that only work with a copy of oneself lose with these partners.
+        mixed = (roll >= cfg.mirror_share) & (roll < cfg.mirror_share + cfg.mixed_share)
+        anyone = size + self.rng.integers(0, opponents, seats.shape)
+        anyone = np.where(self.rng.random(seats.shape) < 0.5, me[:, None], anyone)
+        anyone[np.arange(n), self.rng.integers(0, 4, n)] = me  # at least one learner
+        return np.where(mixed[:, None], anyone, seats).astype(np.int32)
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
         games = evaluate.sample_games(self.rng, rounds, self.cfg.formats, self.cfg.house)
@@ -276,7 +294,7 @@ class Trainer:
 
     def one_generation(self, pool) -> None:
         start, before = time.monotonic(), self.progress()
-        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
+        league = self.league()
         pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
         losses, guesses, waiting, played = [], [], None, 0
         while True:
@@ -314,8 +332,9 @@ class Trainer:
             [m.agent(search=False) for m in models] + league, pool
         )
         best = int(np.argmax(self.fitness))
-        rules = evaluate.compare(
-            models[best].agent(search=False), self.fixed[0], 2_000, seed=1, pool=pool
+        rules, outsider = (
+            evaluate.compare(models[best].agent(search=False), them, 2_000, seed=1, pool=pool)
+            for them in self.fixed[:2]
         )
         genes = [g.dump() for g in self.genes]
         self.generation += 1
@@ -342,6 +361,8 @@ class Trainer:
             "replaced": replaced,
             "vs_rules": {"levels": round(float(rules.levels), 3),
                          "win_rate": round(float(rules.win_rate), 3)},
+            "vs_doubleup": {"levels": round(float(outsider.levels), 3),
+                            "win_rate": round(float(outsider.win_rate), 3)},
             "seconds": round(seconds, 1),
             "progress": round(after, 4),
             "title": self.shown.title,
@@ -355,7 +376,7 @@ class Trainer:
     def champion(self, pool) -> Model:
         """The best member after a longer final tournament."""
         models = self.models(True)
-        league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
+        league = self.league()
         rounds, self.cfg.eval_rounds = self.cfg.eval_rounds, 3 * self.cfg.eval_rounds
         self.fitness, _ = self.tournament([m.agent(search=False) for m in models] + league, pool)
         self.cfg.eval_rounds = rounds

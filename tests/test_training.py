@@ -364,3 +364,23 @@ def test_no_gpu_means_the_cpu(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     assert pick_device() == torch.device("cpu") == pick_device("cpu")
     assert learner.describe(pick_device()) == "cpu, full precision"
+
+
+def test_partners_from_outside_the_population():
+    class Fake:
+        cfg, rng = Config(population=3), np.random.default_rng(0)
+
+    seats = Trainer.lineups(Fake, 8000, 7)[:, :4]
+    learner = seats < 3
+    assert learner.any(1).all() and seats.max() == 9
+    strangers = (learner[:, 0] != learner[:, 2]) | (learner[:, 1] != learner[:, 3])
+    assert 0.08 < strangers.mean() < 0.15  # some mixed rounds look like ordinary ones
+    assert 0.38 < (~learner).any(1).mean() < 0.46
+
+
+def test_the_league_has_new_faces_in_every_generation(tmp_path):
+    trainer = Trainer(TINY, tiny_config(styles=3), Stop(1), tmp_path)
+    assert len(trainer.league()) == 2 + 3
+    trainer.run()
+    entry = json.loads((tmp_path / "history.jsonl").read_text())
+    assert {"levels", "win_rate"} == set(entry["vs_doubleup"])

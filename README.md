@@ -156,7 +156,8 @@ Training took 54 minutes for levels 1-5 and 10 hours for level 6, on Windows wit
 | `shengji bench level4` | measure how fast a bot plays |
 | `shengji export level4 level4.pt` | [write a model for other tools](#weight-files), or rename it |
 
-A bot is a bundled level, an `.npz` file, `rules` (a rule-based bot) or `random`. Add `--help` to
+A bot is a bundled level, an `.npz` file, `rules` (a rule-based bot), `doubleup` (a stronger one
+[from another project](#opponents-from-outside)) or `random`. Add `--help` to
 any command for its options.
 
 ## Training your own
@@ -218,6 +219,13 @@ python train_levels.py 1 2 3 4 5
 That practises every table and option below and replaces the bundled files. Add `--fresh` where
 older checkpoints are in `runs/`. To continue a run from elsewhere, copy its folder in `runs/`
 first.
+
+To keep the bundled files and earlier runs, train somewhere else and compare:
+
+```bash
+python train_levels.py --runs runs/outside --models runs/outside/models
+shengji compare runs/outside/models/level4.npz level4
+```
 
 ### GPUs
 
@@ -281,8 +289,9 @@ files play at full strength only with this engine.
 
 One generation:
 
-1. **Self-play.** Six networks play rounds against themselves, each other and a league: a
-   rule-based bot, past champions, and any bots you add. Levels also face the two below them.
+1. **Self-play.** Six networks play rounds against themselves, each other and a league: past
+   champions, [bots that never learned from self-play](#opponents-from-outside), and any you
+   add. Levels also face the two below them.
 2. **Learning.** Each network predicts how a round will end, given what the player knows and
    the play it is considering. It is trained on the real outcomes of its own decisions, and
    plays whatever it rates highest, plus a little random exploration. This is deep Monte
@@ -296,6 +305,37 @@ One generation:
 
 Bidding, burying the kitty and naming friends are learned the same way by a second, smaller
 network.
+
+### Opponents from outside
+
+Bots that only meet their own kind can settle on habits that work with nobody else. So 30% of
+the rounds are against a league, and in another 15% league players are partners as well. The
+league has:
+
+- `rules`, this project's rule-based bot;
+- `doubleup`, the trained bot of [maohuajie1114/shengji](https://github.com/maohuajie1114/shengji)
+  without its endgame search, ported to run inside the engine
+  ([doubleup.pyx](shengji_bot/engine/doubleup.pyx)). It rates plays by 64 weighted rules of thumb, such as cashing sure winners and keeping pairs whole;
+- four players with random weights for the same rules, new in every generation, so that no
+  single style can be learnt by heart;
+- past champions, and bots added with `--against`.
+
+`doubleup` wins 69.7% of rounds against `rules`. Without search it also beats levels 1-3, and is
+about even with levels 4 and 5 (6,000 rounds each, within about 1.5 points):
+
+| `doubleup` against | level 1 | level 2 | level 3 | level 4 | level 5 | level 6 |
+|---|---|---|---|---|---|---|
+| rounds won | 76.5% | 62.9% | 56.2% | 48.3% | 47.9% | 38.5% |
+
+The bundled levels were trained before these players joined, and it shows a little. In the first
+six tricks of a round, levels 4 and 6 often lead a lone trump that can still be beaten (11% and
+16% of their leads; `doubleup` 5%). Replaying such deals with `doubleup`'s choice instead shows
+that the habit costs about 0.7% of those rounds when the others are `doubleup` (both levels
+together, within about 0.4%). Among copies of level 6 it costs nothing measurable.
+
+In a small test (level 4's networks, 1.8 million rounds of the usual game, two seeds each), the
+new league made bots about 1% better at winning rounds against the same bots trained with the old
+one. It did not reliably change how often they lead lone trumps in so short a run.
 
 ## Measuring strength
 
@@ -355,6 +395,18 @@ view.record([39, 39])  # what the seat to act played
 ```
 
 `from_view` also covers the earlier phases: `phase="draw"`, `"bury"`, `"steal"` or `"call"`.
+
+Bots only bid if they are asked. While the cards are dealt, ask each bot whenever it draws a
+joker or a card of the trump rank, after somebody else bids, and once more after the last card:
+
+```python
+table = dict(landlord=0, rank=0, drawn=48, starter=0, bids=[(1, 13, 1)], house=SITE)
+view = Table.from_view(seat, hand, phase="draw", **table)
+_, bid = bot.choose(view)  # (card, count), or None to pass
+```
+
+`drawn` counts the cards everyone has drawn, `starter` drew first, and `bids` lists earlier bids as
+(seat, card, count). In the opening round leave out `landlord`.
 
 ## Rules
 

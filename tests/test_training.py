@@ -9,12 +9,14 @@ import pytest
 import shengji_bot
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent
+from shengji_bot.engine.features import DIMS, OLD_DIMS
 from shengji_bot.export import export
-from shengji_bot.model import BUNDLED, Model, available, load_model
+from shengji_bot.model import BUNDLED, Model, add_inputs, added_inputs, available, load_model
 from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
+from shengji_bot.train import learner  # noqa: E402
 from shengji_bot.train.learner import PopulationNet, pick_device  # noqa: E402
 from shengji_bot.train.trainer import (  # noqa: E402
     CheckpointError,
@@ -41,14 +43,15 @@ def test_level_ladder_is_what_we_promise():
         Config(**level.config)
         if level.spec.name in available():  # level 6 takes hours to train
             bundled = load_model(level.spec.name)
-            for key in ("name", "tier", "worlds", "width", "depth"):
+            assert bundled.name.startswith(f"Level {level.spec.name[-1]} ")
+            for key in ("tier", "worlds", "width", "depth"):
                 assert getattr(bundled, key) == getattr(level.spec, key)
 
 
 def test_models_load_by_name_or_path():
     assert BUNDLED == Path(shengji_bot.__file__).parent / "models"
     assert {f"level{n}" for n in range(1, 6)} <= set(available())
-    assert load_model(BUNDLED / "level1.npz").name == "level1"
+    assert load_model(BUNDLED / "level1.npz").name == load_model("level1").name
     with pytest.raises(FileNotFoundError, match="level1"):
         load_model("level99")
 
@@ -110,7 +113,7 @@ def test_belief_network_learns_who_holds_what(tmp_path):
     assert model.agent(search=False).belief_net is None
     export(kept, tmp_path / "b.pt")
     shapes = {k: v.shape for k, v in torch.load(tmp_path / "b.pt")["belief"].items()}
-    assert shapes["0.weight"] == (32, 1352) and shapes["2.weight"] == (348, 32)
+    assert shapes["0.weight"] == (32, DIMS["play_state"]) and shapes["2.weight"] == (348, 32)
     # It continues from a checkpoint and passes to a wider child.
     child = replace(spec, name="child", hidden=(24, 16), belief_hidden=(48,))
     train(child, config, Stop(1), tmp_path / "c.npz", runs=tmp_path, start_from="belief")
@@ -205,7 +208,7 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
         raw = path.read_bytes()
         (size,) = struct.unpack("<Q", raw[:8])
         header, state = json.loads(raw[8 : 8 + size]), {}
-        assert json.loads(header.pop("__metadata__")["name"]) == "level2"
+        assert json.loads(header.pop("__metadata__")["name"]) == model.name
         for key, info in header.items():
             a, b = info["data_offsets"]
             data = np.frombuffer(raw[8 + size + a : 8 + size + b], "<f4").reshape(info["shape"])
@@ -221,11 +224,77 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
     from shengji_bot.engine.net import Net
 
     got = net(torch.from_numpy(x).float() / 100).detach().numpy()
-    np.testing.assert_allclose(got, Net(model.play)(x), rtol=0, atol=0.01 * np.abs(got).max())
+    np.testing.assert_allclose(
+        got, Net(model.networks()["play"])(x), rtol=0, atol=0.01 * np.abs(got).max()
+    )
+
+
+def test_older_weights_keep_their_predictions():
+    """Format 3 had fewer inputs; features they did not know make no difference."""
+    rng = np.random.default_rng(3)
+    state, action, setup = (DIMS[k] for k in ("play_state", "play_action", "setup"))
+    old_state, old_action, old_setup = (
+        OLD_DIMS[3][k] for k in ("play_state", "play_action", "setup")
+    )
+    known = {
+        "play": [*range(old_state), *range(state, state + old_action)],
+        "setup": [*range(old_setup)],
+        "belief": [*range(old_state)],
+    }
+    for net, total in (("play", state + action), ("setup", setup), ("belief", state)):
+        x = rng.random((5, total), np.float32)
+        old = rng.random((len(known[net]), 7), np.float32)
+        for weights in (old, torch.from_numpy(old)[None]):
+            new = np.asarray(add_inputs(net, weights)).reshape(total, 7)
+            np.testing.assert_array_equal(new[known[net]], old)
+            np.testing.assert_allclose(x @ new, x[:, known[net]] @ old, rtol=1e-5)
+        assert add_inputs(net, new) is new
+
+    # The same for a population that is still training.
+    grown = PopulationNet(2, setup, (16,), torch.device("cpu"), kind="setup")
+    saved = grown.state()
+    for key in ("params", "moment1", "moment2", "average"):
+        saved[key] = [saved[key][0][:, :old_setup], *saved[key][1:]]
+    grown.load(saved)
+    assert not grown.params[0][:, old_setup:].any()
+    assert (grown.params[0][:, :old_setup] == saved["params"][0]).all()
+
+
+def test_model_files_say_what_they_are(tmp_path):
+    """The online game reads the name, the format and the number of weights from the file."""
+    model, path = load_model("level2"), tmp_path / "my-bot.npz"
+    model.name = "  My Bot "
+    # As if it had never seen the rules that came with format 5.
+    for net in ("play", "setup"):
+        getattr(model, net)[0][0][added_inputs(net)] = 0
+    model.save(path)
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        weights = {k: z[k] for k in z.files if k != "meta"}
+    assert meta["name"] == "My Bot" and all(w.dtype == np.float16 for w in weights.values())
+    assert meta["params"] == sum(w.size for w in weights.values()) == model.params
+    # The new inputs say nothing, so they are left out and older programs can still read it.
+    assert meta["format"] == 4 and meta["dims"] == OLD_DIMS[4] | {"one": DIMS["one"]}
+    assert len(weights["play_w0"]) == OLD_DIMS[4]["play_state"] + OLD_DIMS[4]["play_action"]
+    size = f"{path.stat().st_size:,} bytes"
+    assert all(text in model.summary(path) for text in ("'My Bot'", size, f"{model.params:,}"))
+    same = Model.load(path)
+    assert all((a == b).all() for a, b in zip(same.play[0], model.play[0], strict=True))
+
+    # Once it has learned about them, the file needs the new format.
+    model.play[0][0][added_inputs("play")] = 0.5
+    model.name = ""
+    model.save(path)
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        assert len(z["play_w0"]) == DIMS["play_state"] + DIMS["play_action"]
+    assert (meta["name"], meta["format"], meta["dims"]) == ("Untitled", 5, DIMS)
+    assert Model.load(path).params == meta["params"] == model.params
 
 
 def inputs_of(model):
-    return model.play[0][0].shape[0]
+    """In its file, which may be of the previous format."""
+    return model.networks()["play"][0][0].shape[0]
 
 
 def test_compare_is_fair_and_detects_strength():
@@ -247,17 +316,51 @@ def test_checkpoints_need_the_same_population(tmp_path):
         Trainer(TINY, tiny_config(population=4), Stop(1), tmp_path).resume()
 
 
-def test_half_precision_gradients_agree():
-    if pick_device().type == "cpu":
+def test_the_gpu_trains_like_the_cpu():
+    gpu = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else None
+    if gpu is None:
         pytest.skip("no GPU")
-    x = (torch.rand(2, 4096, 300) < 0.1).to(torch.uint8) * 100
-    y, lr, after = torch.rand(2, 4096, 3) - 0.5, torch.full((2,), 1e-3), []
-    for half in (False, True):
-        torch.manual_seed(0)
-        net = PopulationNet(2, 300, (256, 128), pick_device())
-        net.half = half
-        for _ in range(3):
-            net.step(x.to(net.device), y.to(net.device), lr.to(net.device))
-        after.append([m.cpu().flatten() for m in net.moment1])
-    for a, b in zip(*after, strict=True):
-        assert torch.cosine_similarity(a, b, dim=0) > 0.999
+    assert pick_device() == gpu
+    assert learner.trains_correctly(gpu, half=False) and learner.half_works(gpu)
+    assert learner.describe(gpu).endswith("half precision")
+
+
+@pytest.mark.parametrize("fault", ["wrong", "crash"])
+def test_a_faulty_gpu_is_not_used(monkeypatch, fault):
+    class Broken(PopulationNet):
+        def step(self, x, y, lr):
+            loss = super().step(x, y, lr)
+            if self.device.type != "cpu":
+                if fault == "crash":
+                    raise RuntimeError("no kernel image\nfor this card")
+                self.moment1[0].fill_(float("nan"))
+            return loss
+
+    # A stand-in for a card, really computed on the CPU.
+    fake = type("Fake", (), {"type": "cuda"})()
+    real = learner.PopulationNet.__init__
+
+    def init(self, members, inputs, hidden, device, *args, **kw):
+        real(self, members, inputs, hidden, torch.device("cpu"), *args, **kw)
+        self.device = device
+
+    monkeypatch.setattr(Broken, "__init__", init)
+    monkeypatch.setattr(learner, "PopulationNet", Broken)
+    monkeypatch.setattr(
+        torch.Tensor, "to", lambda t, d, to=torch.Tensor.to: t if d is fake else to(t, d)
+    )
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: fake)
+    with pytest.warns(
+        UserWarning, match="wrong results" if fault == "wrong" else "no kernel image$"
+    ):
+        assert pick_device() == torch.device("cpu")
+    learner.half_works.cache_clear()
+    assert not learner.half_works(fake)
+    learner.half_works.cache_clear()
+
+
+def test_no_gpu_means_the_cpu(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    assert pick_device() == torch.device("cpu") == pick_device("cpu")
+    assert learner.describe(pick_device()) == "cpu, full precision"

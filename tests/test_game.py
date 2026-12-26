@@ -20,7 +20,7 @@ def points(cards):
 
 def play_out(table, rng, on_play=None):
     while table.phase != "done":
-        if table.phase == "draw":
+        if table.phase in ("draw", "steal"):
             options = table.bids()
             if options and rng.random() < 0.3:
                 table.bid(*rng.choice(options))
@@ -120,12 +120,17 @@ def test_kitty_pays_attackers_double_the_longest_unit():
     for hand in hands:
         t.play(hand)
     assert t.result["kitty_bonus"] == 15 * 4
-    assert t.result == {"defended": True, "levels": 1, "attack_points": 60, "kitty_bonus": 60}
+    assert t.result == {
+        "defended": True, "levels": 1, "attack_points": 60, "kitty_bonus": 60,
+        "back_to_two": False, "early": False,
+    }  # fmt: skip
     # The defenders win the last trick: nothing is added.
     t = deal([H + 7] * 2, [H + 5] * 2, *hands[2:], kitty=kitty)
     for hand in ([H + 7] * 2, [H + 5] * 2, *hands[2:]):
         t.play(hand)
-    assert t.result == {"defended": True, "levels": 3, "attack_points": 0, "kitty_bonus": 0}
+    result = t.result
+    assert result["defended"] and result["levels"] == 3
+    assert result["attack_points"] == result["kitty_bonus"] == 0
 
 
 @pytest.mark.parametrize("pts,decks,levels", [
@@ -204,6 +209,6 @@ def test_opening_round_ends_even_if_nobody_ever_bids():
 
 
 def test_bad_setups_are_rejected():
-    for kw in ({"players": 5}, {"players": 9}, {"decks": 1}, {"rank": 13}, {"landlord": 4}):
+    for kw in ({"players": 5}, {"players": 18}, {"decks": 5}, {"rank": 14}, {"landlord": 4}):
         with pytest.raises(ValueError):
             Table(**kw)

@@ -7,8 +7,19 @@ from pathlib import Path
 from Cython.Build import cythonize
 from setuptools import Extension, setup
 
+
+def windows_vectors() -> list[str]:
+    """MSVC has no -march=native, and without being told uses only what CPUs had in 2003."""
+    import ctypes
+
+    has = ctypes.windll.kernel32.IsProcessorFeaturePresent
+    # PF_AVX512F_INSTRUCTIONS_AVAILABLE and PF_AVX2_INSTRUCTIONS_AVAILABLE
+    return ["/arch:AVX512"] if has(41) else ["/arch:AVX2"] if has(40) else []
+
+
 if sys.platform == "win32":
-    BASE, FAST = ["/O2"], ["/O2", "/fp:fast"]
+    BASE = ["/O2", *windows_vectors()]
+    FAST = [*BASE, "/fp:fast"]
 else:
     # Built on the machine that runs it, so target the local CPU's vector units.
     native = "-mcpu=native" if platform.machine() in ("arm64", "aarch64") else "-march=native"

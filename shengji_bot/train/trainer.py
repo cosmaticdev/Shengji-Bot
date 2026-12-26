@@ -13,18 +13,19 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from shengji_bot import evaluate
-from shengji_bot.engine.agent import Agent, run_rounds
+from shengji_bot.engine.agent import SEATS, Agent, run_rounds
 from shengji_bot.engine.features import DIMS
-from shengji_bot.model import Model
-from shengji_bot.train.learner import BeliefNet, PopulationNet, pick_device
+from shengji_bot.house import HouseRules
+from shengji_bot.model import UNTITLED, Model
+from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
+from shengji_bot.train.view import PlainView, Run
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
@@ -44,6 +45,7 @@ class Spec:
     width: int = 5
     depth: int = 0
     belief_hidden: tuple[int, ...] = ()  # a network that guesses hidden cards for search
+    title: str = UNTITLED  # shown to people; `name` is for files
 
 
 @dataclass(frozen=True)
@@ -84,12 +86,10 @@ class Config:
     belief_lr: float = 1e-3
     noise: float = 0.02  # weight mutation, relative to each layer's spread
     formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
+    house: HouseRules | str = "mixed"  # see evaluate.sample_games
     device: str = "auto"
     seed: int = 0
     threads: int = 0  # 0: one per CPU core
-
-
-say = partial(print, flush=True)
 
 
 class CheckpointError(ValueError):
@@ -97,19 +97,27 @@ class CheckpointError(ValueError):
 
 
 class Trainer:
-    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), log=say):
-        self.spec, self.cfg, self.stop, self.log = spec, config, stop, log
+    def __init__(self, spec: Spec, config: Config, stop: Stop, run_dir: Path, league=(), view=None):
+        self.spec, self.cfg, self.stop = spec, config, stop
+        self.view = view or PlainView()
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = pick_device(config.device)
+        about = describe(self.device)
+        self.view.say(f"{spec.name}: learning on {about}")
+        self.shown = Run(spec.name, "" if spec.title == UNTITLED else spec.title, about)
         self.rng = np.random.default_rng(config.seed)
         torch.manual_seed(config.seed)
         members = config.population
         self.play_net = PopulationNet(members, PLAY_DIM, spec.hidden, self.device)
-        self.setup_net = PopulationNet(members, DIMS["setup"], spec.setup_hidden, self.device)
+        self.setup_net = PopulationNet(
+            members, DIMS["setup"], spec.setup_hidden, self.device, kind="setup"
+        )
         self.belief = None
         if spec.belief_hidden:
-            self.belief = BeliefNet(1, DIMS["play_state"], spec.belief_hidden, self.device)
+            self.belief = BeliefNet(
+                1, DIMS["play_state"], spec.belief_hidden, self.device, kind="belief"
+            )
         self.genes = [Genes.random(self.rng) for _ in range(members)]
         self.fixed = [Agent("rules"), *league]  # opponents that never change
         self.snapshots: list[Model] = []
@@ -126,14 +134,14 @@ class Trainer:
         belief = self.belief.export(averaged)[0] if self.belief and averaged else []
         return [
             Model(
-                s.name, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
+                s.title, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
             )
             for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
 
     # -- self-play --
 
-    def lineups(self, n: int, players: np.ndarray, opponents: int) -> np.ndarray:
+    def lineups(self, n: int, opponents: int) -> np.ndarray:
         """Agents 0..population-1 are learners; the league follows."""
         size = self.cfg.population
         me = (np.arange(n) + self.rng.integers(size)) % size
@@ -143,19 +151,19 @@ class Trainer:
         outside = roll > 1 - self.cfg.league_share
         them = np.where(outside, size + self.rng.integers(0, opponents, n), them)
         swap = self.rng.random(n) < 0.5
-        odd = np.arange(8) % 2 == 1
+        odd = np.arange(SEATS) % 2 == 1
         return np.where(odd ^ swap[:, None], them[:, None], me[:, None]).astype(np.int32)
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
-        games = evaluate.sample_games(self.rng, rounds, self.cfg.formats)
-        seats = self.lineups(rounds, games[:, 0], len(agents) - self.cfg.population)
+        games = evaluate.sample_games(self.rng, rounds, self.cfg.formats, self.cfg.house)
+        seats = self.lineups(rounds, len(agents) - self.cfg.population)
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
         deals = 8 * step if self.belief else 0
         return [
             pool.submit(
                 run_rounds, agents, games[i : i + step], seats[i : i + step], seed + i,
-                step * 130, step * 40, deals,
+                step * 240, step * 60, deals,  # enough for the longest rounds
             )
             for i in range(0, rounds, step)
         ]  # fmt: skip
@@ -187,13 +195,16 @@ class Trainer:
         total = torch.zeros(size, device=self.device)
         for i in range(0, need, batch):
             at = picks[:, i : i + batch]
-            total += net.step(x[at], y[at], lr)
+            # Much faster than x[at] on some GPUs.
+            rows, answers = (t.index_select(0, at.flatten()).unflatten(0, at.shape) for t in (x, y))
+            total += net.step(rows, answers, lr)
         return float(total.mean() / steps)
 
     def learn_belief(self, deals: list[np.ndarray], decay: float) -> float:
         """Show the belief network where the unseen cards really were."""
         rows = torch.from_numpy(np.concatenate(deals)).to(self.device)
-        batches = rows[torch.randperm(len(rows), device=self.device)].split(self.cfg.batch)
+        order = torch.randperm(len(rows), device=self.device)
+        batches = rows.index_select(0, order).split(self.cfg.batch)
         lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32, device=self.device)
         x, y = DIMS["play_state"], slice(DIMS["play_state"], None)
         losses = [self.belief.step(b[None, :, :x], b[None, :, y], lr) for b in batches]
@@ -205,12 +216,12 @@ class Trainer:
         """Mean levels per round of each member against everyone else."""
         size = self.cfg.population
         pairs = self.cfg.eval_rounds * size // 2
-        games = evaluate.sample_games(self.rng, pairs, self.cfg.formats)
+        games = evaluate.sample_games(self.rng, pairs, self.cfg.formats, self.cfg.house)
         a = np.arange(pairs) % size
         # Meet every other agent equally often.
         b = (a + 1 + (np.arange(pairs) // size) % (len(agents) - 1)) % len(agents)
         games = np.repeat(games, 2, axis=0)
-        first = np.zeros((2 * pairs, 8), bool)
+        first = np.zeros((2 * pairs, SEATS), bool)
         first[0::2, 0::2] = first[1::2, 1::2] = True
         seats = np.where(first, np.repeat(a, 2)[:, None], np.repeat(b, 2)[:, None])
         out, _ = evaluate.play(agents, games, seats, int(self.rng.integers(2**62)), pool)
@@ -233,20 +244,38 @@ class Trainer:
 
     def run(self) -> Model:
         workers = self.cfg.threads or evaluate.threads()
+        path = self.run_dir / "history.jsonl"
         if self.generation == 0:
-            (self.run_dir / "history.jsonl").unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+        if path.exists():
+            saved = map(json.loads, path.read_text().splitlines())
+            self.shown.history = [h for h in saved if h["generation"] <= self.generation]
+        self.show("starting")
+        self.view.start(self.shown)
         with ThreadPoolExecutor(workers) as pool:
             while self.progress() < 1:
                 self.one_generation(pool)
                 self.save()
+            self.show("choosing the best", 0.99)
             return self.champion(pool)
+
+    def show(self, phase: str, step: float = 0, rounds: int = 0, seconds: float = 0) -> None:
+        """Update what the view shows, `rounds` and `seconds` into a generation."""
+        shown = self.shown
+        shown.phase, shown.step = phase, step
+        shown.progress, shown.seconds = self.progress(rounds, seconds), self.seconds + seconds
+        if self.stop.generations and shown.progress < 1:
+            within = (self.generation + step) / self.stop.generations
+            shown.progress = max(shown.progress, min(within, 0.999))
+        if rounds:
+            shown.speed = rounds / max(seconds, 1e-3)
 
     def progress(self, rounds: int = 0, seconds: float = 0) -> float:
         """How far training is, counting work done since the last generation ended."""
         return self.stop.progress(self.generation, self.seconds + seconds, self.rounds + rounds)
 
     def one_generation(self, pool) -> None:
-        start, size, before = time.monotonic(), self.cfg.population, self.progress()
+        start, before = time.monotonic(), self.progress()
         league = [*self.fixed, *(m.agent(search=False) for m in self.snapshots)]
         pulses = max(1, round(self.cfg.rounds / self.cfg.pulse))
         losses, guesses, waiting, played = [], [], None, 0
@@ -273,9 +302,14 @@ class Trainer:
                 break
             waiting = upcoming
             played += 1
+            spent = time.monotonic() - start
+            self.show(
+                "playing and learning", 0.95 * played / pulses, played * self.cfg.pulse, spent
+            )
         self.rounds += played * self.cfg.pulse
 
         models = self.models(True)
+        self.shown.phase, self.shown.step = "ranking the population", 0.97
         self.fitness, error = self.tournament(
             [m.agent(search=False) for m in models] + league, pool
         )
@@ -283,7 +317,7 @@ class Trainer:
         rules = evaluate.compare(
             models[best].agent(search=False), self.fixed[0], 2_000, seed=1, pool=pool
         )
-        champion_genes = self.genes[best].dump()
+        genes = [g.dump() for g in self.genes]
         self.generation += 1
         seconds = time.monotonic() - start
         self.seconds += seconds
@@ -303,21 +337,20 @@ class Trainer:
             "fitness": [round(float(f), 3) for f in self.fitness],
             "error": round(error, 3),
             "best": best,
-            "genes": champion_genes,
+            "genes": genes[best],
+            "members": genes,
             "replaced": replaced,
             "vs_rules": {"levels": round(float(rules.levels), 3),
                          "win_rate": round(float(rules.win_rate), 3)},
             "seconds": round(seconds, 1),
+            "progress": round(after, 4),
+            "title": self.shown.title,
         }  # fmt: skip
         with (self.run_dir / "history.jsonl").open("a") as f:
             f.write(json.dumps(entry) + "\n")
-        self.log(
-            f"{self.spec.name} gen {self.generation:3d} ({min(after, 1):4.0%})"
-            f"  loss {entry['loss']:.3f}"
-            f"  fitness {self.fitness.min():+.2f}..{self.fitness.max():+.2f}"
-            f"  vs rules {rules.levels:+.2f} ({rules.win_rate:.0%})"
-            f"  replaced {len(replaced)}/{size}  {entry['seconds']:.0f}s"
-        )
+        self.shown.history.append(entry)
+        self.show("saving")
+        self.view.generation(self.shown)
 
     def champion(self, pool) -> Model:
         """The best member after a longer final tournament."""
@@ -424,23 +457,27 @@ def train(
     league: Sequence[Model] = (),
     start_from: str | None = None,
     fresh: bool = False,
-    log=say,
+    log=None,
+    view: PlainView | None = None,
 ) -> Model:
     """Train until `stop`, keep the champion in `out`, and return it.
 
     A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
-    can start from the final population of another one with networks no wider.
+    can start from the final population of another one with networks no wider. `view` shows
+    the progress; by default that is a line per generation, printed or passed to `log`.
     """
     opponents = [m.agent(search=False) for m in league]
-    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, log)
+    view = view or PlainView(log)
+    trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, view)
     if not fresh and trainer.resume():
-        log(f"{spec.name}: continuing after generation {trainer.generation}")
+        view.say(f"{spec.name}: continuing after generation {trainer.generation}")
         if trainer.progress() >= 1:
-            log(f"{spec.name}: already trained this far; raise the limit to train further")
+            view.say(f"{spec.name}: already trained this far; raise the limit to train further")
     elif start_from:
         trainer.inherit(Path(runs) / start_from)
-        log(f"{spec.name}: starting from the population of {start_from}")
-    model = trainer.run()
+        view.say(f"{spec.name}: starting from the population of {start_from}")
+    with view:
+        model = trainer.run()
     model.save(out)
-    log(f"saved {out}")
+    view.say(model.summary(out))
     return model

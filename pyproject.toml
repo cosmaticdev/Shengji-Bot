@@ -10,11 +10,11 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-dependencies = ["numpy>=2.0"]
+dependencies = ["numpy>=2.0", "rich>=13.7"]
 
 [project.optional-dependencies]
-train = ["torch>=2.5"]
-dev = ["pytest>=8", "ruff>=0.8", "torch>=2.5", "cython>=3.1", "setuptools>=77"]
+train = ["torch>=2.6"]
+dev = ["pytest>=8", "ruff>=0.8", "torch>=2.6", "cython>=3.1", "setuptools>=77"]
 
 [project.scripts]
 shengji = "shengji_bot.cli:main"

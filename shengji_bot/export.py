@@ -4,6 +4,7 @@ Weights are float32 and shaped (outputs, inputs), as in torch.nn.Linear. Each ne
 a plain stack of linear layers with ReLU between them. It takes the byte features of
 engine/features.pyx divided by 100 and returns the expected (win, levels, points) after an
 action, each from -1 to 1. The bot plays the action with the best average, weighted by `goal`.
+The number of inputs goes with `format` and `dims` in the metadata.
 A belief network, if there is one, takes the state features alone and returns, for each of
 58 card slots and 6 holders (the next five players, then the kitty), how much likelier than
 chance it is that the holder has the card, as a logarithm.
@@ -15,15 +16,16 @@ from pathlib import Path
 
 import numpy as np
 
-from shengji_bot.model import NETS, Model
+from shengji_bot.model import Model
 
 
 def state_dicts(model: Model) -> dict[str, dict[str, np.ndarray]]:
     """Per network, a state dict for nn.Sequential(Linear, ReLU, Linear, ..., Linear)."""
     out = {}
-    for net in filter(lambda n: getattr(model, n), NETS):
-        out[net] = {}
-        for i, (w, b) in enumerate(getattr(model, net)):
+    for net, layers in model.networks().items():
+        if layers:
+            out[net] = {}
+        for i, (w, b) in enumerate(layers):
             out[net][f"{2 * i}.weight"] = np.ascontiguousarray(w.T, np.float32)
             out[net][f"{2 * i}.bias"] = np.ascontiguousarray(b, np.float32)
     return out

@@ -3,11 +3,12 @@ import random
 import numpy as np
 import pytest
 
-from shengji_bot.engine.agent import Agent, Player, run_rounds
+from shengji_bot.engine.agent import SEATS, Agent, Player, run_rounds
 from shengji_bot.engine.features import BELIEF_DIMS, DIMS, play_features, state_features
 from shengji_bot.engine.game import Table
 from shengji_bot.engine.moves import candidates
 from shengji_bot.engine.net import Net
+from shengji_bot.model import load_model
 
 PLAY_DIM = DIMS["play_state"] + DIMS["play_action"]
 
@@ -33,7 +34,7 @@ def games(n, players=4, decks=2, ff=0, landlord=0):
 
 
 def seats(n, a=0, b=1):
-    return np.tile(np.array([a, b] * 4, np.int32), (n, 1))
+    return np.tile(np.array([a, b] * (SEATS // 2), np.int32), (n, 1))
 
 
 def midgame(rng, seed, tricks=6, **kw):
@@ -76,9 +77,11 @@ def reshuffled(table, rng):
     return table.with_hidden(hands, kitty), swaps
 
 
-def test_net_matches_numpy():
+# Wide layers go through the vector code, in tiles whose sizes depend on the CPU.
+@pytest.mark.parametrize("hidden", [(20, 10), (256, 128), (1024, 512), (417, 97)])
+def test_net_matches_numpy(hidden):
     rng = np.random.default_rng(3)
-    sizes = [50, 20, 10, 3]
+    sizes = [50, *hidden, 3]
     layers = [
         (rng.normal(size=(a, b)).astype(np.float32), rng.normal(size=b).astype(np.float32))
         for a, b in zip(sizes, sizes[1:], strict=False)
@@ -162,7 +165,7 @@ def test_only_counting_tiers_use_played_cards():
             assert candidates(table, tier) == candidates(forgot, tier)
         differs += (state_features(table, me, 4) != state_features(forgot, me, 4)).any()
         # Tier 5 also knows who played what: erasing it changes the last block.
-        new = slice(772, None)
+        new = slice(772, 1352)
         assert not state_features(table, me, 4)[new].any()
         assert (state_features(table, me, 5)[new] != state_features(forgot, me, 5)[new]).any()
     assert differs > 20
@@ -221,6 +224,10 @@ def test_recorded_deals_are_the_real_ones():
     holders = holders.reshape(-1, *BELIEF_DIMS).sum(1)
     assert set(holders[:, -1]) <= {0, 8} and (holders[:, 3:5] == 0).all()
     assert (holders[:, :3].sum(1) > 0).all() and holders[:, :3].max() <= 25
+    # Nobody holds more copies than exist, even after a landlord buried a card shown in a bid.
+    agents = [load_model("level4").agent(eps=0.3, slot=0)] * 2
+    *_, deals = run_rounds(agents, games(1500), seats(1500), 1, 0, 0, 20_000)
+    assert deals[:, DIMS["play_state"] :].max() == 2
 
 
 def test_beliefs_steer_the_sampled_deals():
@@ -240,10 +247,12 @@ def test_beliefs_steer_the_sampled_deals():
     assert moved > 5
 
 
-@pytest.mark.parametrize("config", [(5, 2, 1), (6, 3, 0), (6, 3, 1), (7, 3, 1), (8, 4, 1)])
+@pytest.mark.parametrize(
+    "config", [(4, 1, 0), (5, 2, 1), (6, 3, 0), (7, 3, 1), (8, 4, 1), (13, 6, 1), (16, 16, 1)]
+)
 def test_agents_play_every_format(config):
     agents = [net_agent(), Agent("rules"), Agent("random")]
-    mixed = np.tile(np.array([0, 1, 2, 0, 1, 2, 0, 1], np.int32), (20, 1))
+    mixed = np.tile(np.arange(SEATS, dtype=np.int32) % 3, (20, 1))
     out, points, *_ = run_rounds(agents, games(20, *config, landlord=-1), mixed, 1)
     assert (np.abs(out) <= 1).all() and (points >= 0).all()
 

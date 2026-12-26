@@ -20,21 +20,34 @@ import numpy as np
 from libc.stdint cimport int8_t
 from libc.string cimport memset
 
-from shengji_bot.engine.game cimport BURY, CALL, DRAW, Table, attack_points
+from shengji_bot.engine.game cimport (
+    BURY,
+    CALL,
+    DRAW,
+    STEAL,
+    Table,
+    attack_points,
+    bid_rank,
+    friends,
+)
+from shengji_bot.engine.game cimport House, Round
 from shengji_bot.engine.moves cimport others_void, unseen_cards
 from shengji_bot.engine.rules cimport (
     MAXI,
+    BIG_JOKER,
     MAXN,
+    RAINBOW,
     SMALL_JOKER,
     TRUMP,
     Format,
     Trump,
+    beatable,
     beats,
     card_points,
     format_from_play,
+    is_bomb,
     suit_counts,
     trump_init,
-    unit_beatable,
 )
 
 
@@ -87,6 +100,106 @@ cdef inline void _thermo(View* V, uint8_t* counts, int planes, uint8_t* x) noexc
             x[k * SLOTS + V.slot[c]] = ONE
 
 
+cdef inline void _fourth(View* V, uint8_t* counts, uint8_t* x) noexcept nogil:
+    cdef int c
+    for c in range(NCARD):
+        if counts[c] > 3:
+            x[V.slot[c]] = ONE
+
+
+cdef void _house(Round* R, uint8_t* x) noexcept nogil:
+    """The house rules that matter once trumps are known: 10 features."""
+    cdef int named = R.H.friends if R.H.friends else friends(R.n)
+    x[0] = _q(named, 2) if R.ff else 0
+    x[1] = _q(R.ksize, 10)
+    x[2] = _flag(R.H.power)
+    x[3] = _flag(R.H.throw_penalty)
+    x[4] = _flag(R.H.bonus and R.ff)
+    x[5] = _flag(R.H.uncapped)
+    x[6] = _flag(R.H.single_join and R.ff)
+    x[7] = _flag(R.H.friend_cards == 1 and R.ff)
+    x[8] = _flag(R.rank == 13)
+    x[9] = _flag(R.H.first_bidder)
+
+
+cdef inline void _beyond(View* V, uint8_t* counts, uint8_t* x) noexcept nogil:
+    """Copies after the fourth."""
+    cdef int c
+    for c in range(NCARD):
+        if counts[c] > 4:
+            x[V.slot[c]] = _q(counts[c] - 4, 4)
+
+
+cdef inline void _missing(Round* R, View* V, uint8_t* x) noexcept nogil:
+    """Copies that were taken out of the decks."""
+    cdef int c
+    if R.ncards == NCARD * R.d:
+        return
+    for c in range(NCARD):
+        if R.copies[c] < R.d:
+            x[V.slot[c]] = _q(R.d - R.copies[c], R.d)
+
+
+cdef void _table(Round* R, int seat, uint8_t* x) noexcept nogil:
+    """Unusual tables and rules, as differences from the usual: TABLE features."""
+    cdef House* H = &R.H
+    cdef int named = H.friends if H.friends else friends(R.n), usual = 20 * R.d
+    if R.n > 8:
+        x[0] = ONE
+        x[1] = _q(R.n - 8, 4)
+    x[2] = _flag(R.d == 1)
+    if R.d > 4:
+        x[3] = ONE
+        x[4] = _q(R.d - 4, 4)
+    if R.ff and named > 3:
+        x[5] = _q(named - 3, 4)
+    x[6] = _flag(R.ksize == 0)
+    if R.ksize > 20:
+        x[7] = _q(R.ksize - 20, 10)
+    if H.P.protect:
+        x[7 + H.P.protect] = ONE        # 8-11
+    if H.P.throw_win:
+        x[11 + H.P.throw_win] = ONE     # 12, 13
+    if H.P.width:
+        x[14] = _q(H.P.width, 2)
+        x[15] = _flag(H.P.width < 0)
+    if H.P.length:
+        x[16] = _q(H.P.length, 2)
+        x[17] = _flag(H.P.length < 0)
+    if H.P.bombs:
+        x[17 + H.P.bombs] = ONE         # 18, 19
+    if H.P.rainbow:
+        x[20] = ONE
+        x[21] = _q(H.P.rainbow - 4, 4)
+    if H.jacks:
+        x[22] = ONE
+        x[23] = _flag(R.rank == 9)
+    if H.steal:
+        x[24] = ONE
+        x[25] = _flag(R.burier != R.landlord)
+        x[26] = _flag(R.burier == seat and seat != R.landlord)
+        x[27] = _flag(R.burier != R.landlord and not R.ff and (R.burier - R.landlord) % 2 == 0)
+    if R.S.step != usual:
+        x[28] = _q(R.S.step - usual, usual)
+        x[29] = _q(usual - R.S.step, usual)
+        x[30] = _q(R.S.need, max(1, R.total))
+    if H.turnover:
+        x[31] = _q(H.turnover, 2)
+        x[32] = _flag(H.turnover < 0)
+    if H.deadzone:
+        x[33] = _q(H.deadzone, 2)
+        x[34] = _flag(H.deadzone < 0)
+    x[35] = _flag(R.S.even)
+    if R.copies[SMALL_JOKER] < R.d or R.copies[BIG_JOKER] < R.d:
+        x[36] = _q(R.copies[SMALL_JOKER], R.d)
+        x[37] = _q(R.copies[BIG_JOKER], R.d)
+        x[38] = ONE
+    if H.lowest[0] or H.lowest[1]:
+        x[39] = ONE
+        x[40] = _q(NCARD * R.d - R.ncards, NCARD)
+        x[41] = _q(100 * R.d - R.total, 100)
+
+
 cdef inline void _plane(View* V, Play* p, uint8_t* x) noexcept nogil:
     cdef int i
     for i in range(p.n):
@@ -106,8 +219,9 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
     cdef Trump* T = &R.T
     cdef View* V = &C.V
     cdef int8_t cnt[MAXI]
-    cdef int i, s, k, es, v, open_calls, own, others, hidden, step = 20 * R.d
+    cdef int i, s, k, es, v, open_calls, own, others, hidden, line, need = R.S.need
     cdef int rel[3]
+    cdef uint8_t* last = x + PLAY_STATE_3
     memset(x, 0, PLAY_STATE)
     _make_view(T, R.hand[seat], V)
     unseen_cards(R, seat, tier, C.unseen)
@@ -123,8 +237,10 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
     x += 2 * SLOTS
     x[T.rank] = ONE
     x[13] = _flag(T.suit < 0)
-    x[14 + R.n - 4] = ONE
-    x[19 + R.d - 2] = ONE
+    if R.n <= NEAR:
+        x[14 + R.n - 4] = ONE
+    if 2 <= R.d <= 4:
+        x[19 + R.d - 2] = ONE
     x[22] = _flag(R.ff)
     x[23] = _flag(seat == R.landlord)
     x[24] = _flag(R.team[seat] == 1)
@@ -149,9 +265,15 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
         for i in range(R.lead.nu):
             x[10] = max(x[10], _q(R.lead.u[i].w, 2))
             x[11] = max(x[11], _q(R.lead.u[i].len, 3))
-        x[12 + V.suit[R.lead.suit]] = ONE
-        x[17] = _flag(R.win.suit == TRUMP)
-        x[18] = _q(T.pos[R.win.u[R.win.nu - 1].c[0]], 12)
+        if R.lead.suit == RAINBOW:
+            last[PLAY_STATE_4 - PLAY_STATE_3 + 42] = ONE
+            x[18] = _q(R.win.u[0].c[0], 12)
+        else:
+            x[12 + V.suit[R.lead.suit]] = ONE
+            x[17] = _flag(R.win.suit == TRUMP)
+            x[18] = _q(T.pos[R.win.u[R.win.nu - 1].c[0]], 12)
+        if T.P.bombs and R.win.nu == 1 and R.win.u[0].len == 1 and R.win.u[0].w >= 4:
+            last[PLAY_STATE_4 - PLAY_STATE_3 + 43] = ONE
     x += 19
     for es in range(NES):
         v = suit_counts(T, R.hand[seat], es, cnt)
@@ -162,7 +284,7 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
         v += R.hand[seat][i] * card_points(i)
     x[10] = _q(v, 60)
     x += 11
-    for k in range(1, R.n):  # who sits where
+    for k in range(1, min(R.n, NEAR)):  # who sits where
         s = (seat + k) % R.n
         x[(k - 1) * 3 + _relation(R, seat, s)] = ONE
         x[21 + k - 1] = _flag(s == R.landlord)
@@ -193,21 +315,27 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
             else:
                 hidden += R.pts[s]
         v = attack_points(R)
-        x[0] = _q(v, 2 * step)
-        x[1] = _q(own, 2 * step)
-        x[2] = _q(others, 2 * step)
-        x[3] = _q(hidden, 2 * step)
+        x[0] = _q(v, need)
+        x[1] = _q(own, need)
+        x[2] = _q(others, need)
+        x[3] = _q(hidden, need)
         for i in range(10):  # each level boundary, and halfway to it
-            x[4 + i] = _flag(v >= (step * i) // 2 and v > 0)
+            if i <= 4:
+                line = need * i // 4
+            elif i <= 6:
+                line = need + (R.S.free - need) * (i - 4) // 2
+            else:
+                line = R.S.free + R.S.step * (i - 6) // 2
+            x[4 + i] = _flag(v >= line and v > 0)
     x += 14
 
     # -- tier 3: remembered voids and the landlord's own kitty --
     if tier >= 3:
-        for k in range(1, R.n):
+        for k in range(1, min(R.n, NEAR)):
             s = (seat + k) % R.n
             for es in range(NES):
                 x[(k - 1) * NES + V.suit[es]] = _flag(R.voids[s][es])
-        if seat == R.landlord:
+        if seat == R.burier:
             for i in range(NCARD):
                 x[7 * NES + V.slot[i]] = _q(R.kitty[i], 2)
     x += 7 * NES + SLOTS
@@ -216,7 +344,7 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
     if tier >= 4:
         _thermo(V, C.unseen, 3, x)
         x += 3 * SLOTS
-        for k in range(1, R.n):
+        for k in range(1, min(R.n, NEAR)):
             s = (seat + k) % R.n
             for es in range(NES):
                 x[(k - 1) * NES + V.suit[es]] = _flag(R.nopair[s][es])
@@ -250,15 +378,49 @@ cdef void encode_state(Round* R, int seat, int tier, Context* C, uint8_t* x) noe
                     x[SLOTS + V.slot[i]] = _q(R.known[s][i], 2)
             x += 2 * SLOTS
 
+    # -- house rules (tier 1) and fourth copies --
+    _house(R, last)
+    _fourth(V, R.hand[seat], last + 16)
+    if tier >= 4:
+        _fourth(V, C.unseen, last + 16 + SLOTS)
+
+    # -- unusual tables, rules and decks --
+    last += PLAY_STATE_4 - PLAY_STATE_3
+    _table(R, seat, last)
+    last += TABLE
+    if R.n > NEAR:
+        for k in range(NEAR, R.n):
+            s = (seat + k) % R.n
+            i = _relation(R, seat, s)
+            last[i] = _q(k - NEAR + 1, 4)  # how far away the last one of this kind sits
+            last[3] = max(last[3], _flag(s == R.landlord))
+            for es in range(NES):
+                if tier >= 3 and R.voids[s][es]:
+                    last[4 + V.suit[es]] += ONE // 8
+                if tier >= 4 and R.nopair[s][es]:
+                    last[9 + V.suit[es]] += ONE // 8
+    last += FAR
+    if R.d > 4:
+        _beyond(V, R.hand[seat], last)
+        if tier >= 4:
+            _beyond(V, C.unseen, last + SLOTS)
+    _missing(R, V, last + 2 * SLOTS)
+
+
+cdef inline bint _holds_up(Trump* T, uint8_t* unseen, Format* f) noexcept nogil:
+    """Whether the cards still out can beat no part of these units in their own suit."""
+    return beatable(T, unseen, f) < 0
+
 
 cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexcept nogil:
     cdef Trump* T = &R.T
     cdef uint8_t counts[NCARD]
     cdef uint8_t used[NES]
+    cdef uint8_t* extra = x + PLAY_ACTION_4
     cdef int8_t cnt[MAXI]
     cdef int i, c, es, pts = 0, trumps = 0, suits = 0, split = 0, emptied = 0, big = 0
     cdef int wide = 0, long_ = 0
-    cdef bint win, safe
+    cdef bint win = False, safe
     cdef Format f, out
     memset(x, 0, PLAY_ACTION)
     memset(counts, 0, NCARD)
@@ -271,6 +433,7 @@ cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexc
         big = max(big, T.pos[c])
         trumps += T.es[c] == TRUMP
     _thermo(&C.V, counts, 3, x)
+    _fourth(&C.V, counts, x + PLAY_ACTION_3)
     x += 3 * SLOTS
     for c in range(NCARD):
         # Breaking up a pair (or more) that stays partly in hand.
@@ -294,13 +457,10 @@ cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexc
     x[7] = _q(big, 12)
     if R.played == 0:
         format_from_play(T, p, &f)
-        suit_counts(T, C.unseen, f.suit, cnt)
-        safe = True
         for i in range(f.nu):
             wide = max(wide, f.u[i].w)
             long_ = max(long_, f.u[i].len)
-            if not C.free_suit[f.suit] and unit_beatable(T, f.suit, cnt, &f.u[i]):
-                safe = False
+        safe = ((f.suit != RAINBOW and C.free_suit[f.suit]) or _holds_up(T, C.unseen, &f))
         x[8] = _flag(safe)
         x[9] = _flag(f.nu > 1)
         x[10] = _flag(f.nu > 1 and not safe)
@@ -317,12 +477,21 @@ cdef void encode_play(Round* R, int seat, Context* C, Play* p, uint8_t* x) noexc
         x[17] = _q(pts, 20) if win or i == 0 else 0
         x[18] = _q(pts, 20) if not win and i == 1 else 0
         if win:
-            suit_counts(T, C.unseen, out.suit, cnt)
-            safe = True
-            for i in range(out.nu):
-                if unit_beatable(T, out.suit, cnt, &out.u[i]):
-                    safe = False
-            x[19] = _flag(safe)
+            x[19] = _flag(_holds_up(T, C.unseen, &out))
+    # What only unusual tables and rules make possible.
+    if T.P.bombs and is_bomb(T, p):
+        extra[0] = ONE
+        extra[1] = _flag(R.played > 0 and win)
+    extra[2] = _flag(R.played == 0 and f.suit == RAINBOW)
+    if R.d > 4:
+        for c in range(NCARD):
+            if counts[c] > 4:
+                extra[3] = max(extra[3], _q(counts[c] - 4, 4))
+        if p.n > 12:
+            extra[4] = _q(p.n - 12, 12)
+    if R.H.jacks and R.rank == 9 and p.n == 1 and p.c[0] < SMALL_JOKER and p.c[0] % 13 == 9:
+        extra[5] = ONE
+        extra[6] = _flag(R.hn[seat] == 1)
 
 
 cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil:
@@ -336,24 +505,46 @@ cdef void encode_holders(Round* R, int seat, View* V, uint8_t* x) noexcept nogil
     for c in range(NCARD):
         for k in range(1, min(R.n, MEMORY + 1)):
             s = (seat + k) % R.n
-            x[V.slot[c] * HOLDERS + k - 1] = R.hand[s][c] - R.known[s][c]
-        if seat != R.landlord:
+            # Whoever has the kitty may have buried a card shown in a bid, which nobody else can tell.
+            x[V.slot[c] * HOLDERS + k - 1] = max(0, R.hand[s][c] - R.known[s][c])
+        if seat != R.burier:
             x[V.slot[c] * HOLDERS + MEMORY] = R.kitty[c]
 
 
 # ----------------------------------------------------------- bidding, kitty, friends
 
 cdef void _encode_setup(Round* R, int seat, Trump* T, View* V, uint8_t* x) noexcept nogil:
-    """Hand under trump T, and the table. Uses the first 3 * SLOTS + 60 features."""
+    """Hand under trump T, and the table: the first 3 * SLOTS + 60 features and the last block."""
     cdef int8_t cnt[MAXI]
     cdef int es, i, v, pairs, runs
-    cdef int8_t was
+    cdef uint8_t* last = x + SETUP_DIM_3
+    _house(R, last)
+    last[10] = _flag(R.H.bidding == 1)
+    last[11] = _flag(R.H.bidding == 2)
+    last[12] = _flag(R.H.joker_bids == 1)
+    last[13] = _flag(R.H.joker_bids == 2)
+    last[14] = _flag(R.H.joker_bids == 3)
+    last[15] = _flag(R.H.reinforce == 1)
+    last[16] = _flag(R.H.reinforce == 2)
+    last[17] = _flag(R.H.kitty_bid == 1)
+    last[18] = _flag(R.H.friend_cards == 2 and R.ff)
+    last[19] = _flag(R.H.friend_cards == 3 and R.ff)
+    _fourth(V, R.hand[seat], last + 24)
+    last += SETUP_DIM_4 - SETUP_DIM_3
+    _table(R, seat, last)
+    last[TABLE] = _flag(R.phase == STEAL)
+    last[TABLE + 1] = _flag(R.phase == BURY and seat != R.landlord)
+    if R.d > 4:
+        _beyond(V, R.hand[seat], last + TABLE + 8)
+    _missing(R, V, last + TABLE + 8 + SLOTS)
     _thermo(V, R.hand[seat], 3, x)
     x += 3 * SLOTS
     x[T.rank] = ONE
     x[13] = _flag(T.suit < 0)
-    x[14 + R.n - 4] = ONE
-    x[19 + R.d - 2] = ONE
+    if R.n <= NEAR:
+        x[14 + R.n - 4] = ONE
+    if 2 <= R.d <= 4:
+        x[19 + R.d - 2] = ONE
     x[22] = _flag(R.ff)
     x[23] = _q(R.hn[seat], 25)
     x[24] = _flag(R.phase == DRAW)
@@ -390,7 +581,8 @@ cdef void encode_bid(Round* R, int seat, Bid* b, uint8_t* x) noexcept nogil:
     cdef Bid* top = b if b.count else &R.bid
     cdef int who
     memset(x, 0, SETUP_DIM)
-    trump_init(&T, R.rank, -1 if top.seat < 0 or top.card >= SMALL_JOKER else top.card // 13)
+    trump_init(&T, bid_rank(R, top.seat if top.seat >= 0 else seat),
+               -1 if top.seat < 0 or top.card >= SMALL_JOKER else top.card // 13, &R.H.P)
     _make_view(&T, R.hand[seat], &V)
     _encode_setup(R, seat, &T, &V, x)
     x += 3 * SLOTS + 60
@@ -410,7 +602,7 @@ cdef void encode_bid(Round* R, int seat, Bid* b, uint8_t* x) noexcept nogil:
 
 cdef void encode_bury(Round* R, int card, uint8_t* x) noexcept nogil:
     cdef View V
-    cdef int c, es = R.T.es[card], s = R.landlord
+    cdef int c, es = R.T.es[card], s = R.burier
     cdef int8_t cnt[MAXI]
     memset(x, 0, SETUP_DIM)
     _make_view(&R.T, R.hand[s], &V)
@@ -434,12 +626,15 @@ cdef void encode_call(Round* R, int card, int skip, uint8_t* x) noexcept nogil:
     memset(x, 0, SETUP_DIM)
     _make_view(&R.T, R.hand[s], &V)
     _encode_setup(R, s, &R.T, &V, x)
+    if skip > 3:
+        x[SETUP_DIM_4 + TABLE + 2] = _q(skip - 3, 4)
     x += 3 * SLOTS + 70 + 2 * SLOTS + 6
     x[V.slot[card]] = ONE
-    x[SLOTS + skip] = ONE
+    if skip < 4:
+        x[SLOTS + skip] = ONE
     x[SLOTS + 4] = _q(R.hand[s][card], 2)
     x[SLOTS + 5] = _flag(R.hand[s][card] > skip)
-    for i in range(R.called):
+    for i in range(min(R.called, 3)):
         x[SLOTS + 6 + i] = _flag(R.fcard[i] == card)
 
 
@@ -447,6 +642,11 @@ cdef void encode_call(Round* R, int card, int skip, uint8_t* x) noexcept nogil:
 
 DIMS = {"play_state": PLAY_STATE, "play_action": PLAY_ACTION, "setup": SETUP_DIM, "one": ONE}
 BELIEF_DIMS = (SLOTS, HOLDERS)
+# What earlier model formats had.
+OLD_DIMS = {
+    3: {"play_state": PLAY_STATE_3, "play_action": PLAY_ACTION_3, "setup": SETUP_DIM_3},
+    4: {"play_state": PLAY_STATE_4, "play_action": PLAY_ACTION_4, "setup": SETUP_DIM_4},
+}
 
 
 def state_features(Table table, int seat, int tier):

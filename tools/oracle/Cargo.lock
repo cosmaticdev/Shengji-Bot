@@ -366,6 +366,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shengji-core"
+version = "0.1.0"
+source = "git+https://github.com/rbtying/shengji?rev=71f8d43ee1094fa17206a938ba76813b29e16b0b#71f8d43ee1094fa17206a938ba76813b29e16b0b"
+dependencies = [
+ "anyhow",
+ "lazy_static",
+ "rand",
+ "schemars",
+ "serde",
+ "serde_json",
+ "shengji-mechanics",
+ "slog",
+ "slog_derive",
+ "thiserror",
+ "url",
+]
+
+[[package]]
 name = "shengji-mechanics"
 version = "0.1.0"
 source = "git+https://github.com/rbtying/shengji?rev=71f8d43ee1094fa17206a938ba76813b29e16b0b#71f8d43ee1094fa17206a938ba76813b29e16b0b"
@@ -388,7 +406,9 @@ name = "shengji-oracle"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "shengji-core",
  "shengji-mechanics",
+ "slog",
 ]
 
 [[package]]

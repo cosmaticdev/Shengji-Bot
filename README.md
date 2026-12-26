@@ -3,8 +3,12 @@
 Bots for the card game [Shengji](https://robertying.com/shengji/rules.html) (升级, also called
 tractor or 80 points) that teach themselves to play. Populations of neural networks play
 each other, learn from the results, and evolve over generations, for as long as you let
-them. Five trained difficulty levels are included, from a novice to a card-counting master
-that plays out possible deals before it commits.
+them. Six trained levels are included, from a novice to a grandmaster that counts cards,
+guesses who holds the rest, and plays out likely deals before it commits.
+
+[Quick start](#quick-start) · [Levels](#the-levels) · [Commands](#commands) ·
+[Training](#training-your-own) · [Using a bot in code](#using-a-bot-in-your-own-code) ·
+[Rules](#rules) · [Tests](#tests)
 
 - **Fast.** The rules, bots, network inference and self-play are Cython running without the
   GIL, so every core plays at once.
@@ -20,26 +24,29 @@ You need Python 3.11+ and a C compiler (Xcode Command Line Tools, gcc or MSVC).
 
 ```bash
 git clone https://github.com/cosmaticdev/Shengji-Bot && cd Shengji-Bot
-```
-```bash
 python3 -m venv .venv && source .venv/bin/activate
-```
-```bash
 pip install -e '.[dev]'
 ```
 
-Play a match against three level 3 bots, or choose each bot:
+On Windows, in PowerShell:
+
+```powershell
+git clone https://github.com/cosmaticdev/Shengji-Bot; cd Shengji-Bot
+python -m venv .venv; .venv\Scripts\activate
+pip install -e ".[dev]"
+```
+
+To train on a GPU, install the [right PyTorch build](#gpus) instead of the last line. Then play
+a match against three level 3 bots, or choose each bot:
 
 ```bash
 shengji play level3
-```
-```bash
-shengji play level2 level5 level2
+shengji play level2 level6 level2
 ```
 
 Seat 2 is your partner, seats 1 and 3 are your opponents. When it is your turn to play
 cards, type `hint` to see what the first bot would do, or pick another adviser with `--hints
-level5`.
+level6`.
 
 ## The levels
 
@@ -50,7 +57,7 @@ level5`.
 | 3 Regular | + who is out of which suit; own buried cards | no | 192-192-96 | no |
 | 4 Expert | + every card played so far | **yes** | 256-256-128 | no |
 | 5 Master | same as level 4 | **yes** | 256-256-128 | **yes** |
-| 6 Grandmaster (in training) | + who played each card | **yes** | 1024-512-256 | **yes**, smarter |
+| 6 Grandmaster | + who played each card | **yes** | 1024-512-256 | **yes**, smarter |
 
 Levels differ in what they may know, how much they can learn, and how long they train.
 The limits are enforced where positions are encoded
@@ -64,16 +71,19 @@ five best-looking plays it deals the unseen cards at random in 24 ways that fit 
 end, and picks the play with the best average, counting the network's own estimate as four
 more deals.
 
-Level 6 is a long training run that is not bundled yet; `python train_levels.py 6` trains it
-(10 hours). It differs from level 5 in four ways:
+Level 6 starts from level 5's final population and trains for 10 hours. It differs from level 5
+in four ways:
 
 - It remembers who played each card, not just which cards are gone.
 - A second network learns to guess who holds each unseen card, so the deals it samples are
   likely ones rather than merely possible ones.
 - It looks two of its own decisions ahead and then trusts its network, instead of playing
-  every deal to the end. That is both faster and stronger.
-- Its networks are larger and train for more than twice as many rounds as levels 1-5 together
-  (an estimate, for the computer below).
+  every deal to the end. That saves enough time to compare eight plays over 100 deals.
+- Its networks are larger and trained on 87 million rounds, 3.2 times as many as levels 1-5
+  together.
+
+All this takes level 6 about 0.17 s per play in the usual game (one thread of a Ryzen 7
+9800X3D), and at times 0.6 s. Level 5 needs about 0.02 s.
 
 No bot can win every round. The deal decides many of them, and other players' cards are
 hidden. As a yardstick, a cheating version of an earlier level 5 that saw all hands and the
@@ -91,45 +101,63 @@ played twice with the sides swapped, and each side is one level.
 | 3 Regular | 57.4% | 62.4% | 2.4 million | 5 min |
 | 4 Expert | 56.8% | 67.8% | 15.2 million | 30 min |
 | 5 Master | 54.0% | 70.8% | + 9.1 million | + 18 min |
+| 6 Grandmaster | 66.6% | 83.1% | + 87.2 million | + 10 h |
 
 Levels 1-4 played 10,000 rounds per pairing (within about 1 point). Level 5 is slower because
 it searches, so it played 3,000 rounds against level 4 (within about 2 points) and 1,000
 against the rule-based bot (within about 3). Its edge is the search: its network alone beats
-level 4 in only 50.2% of rounds.
+level 4 in only 50.2% of rounds. Level 6 played 1,000 rounds in each pairing (within about 3
+points). Without search on either side, its network beats level 5's in 59.6% of rounds (40,000,
+within about half a point).
 
-The bots also beat the rule-based bot at every other table. Level 5's network alone, without
+The bots also beat the rule-based bot at every other table. Level 6's network alone, without
 search, wins this share of rounds (4,000 per table, within about 2 points):
 
 | Decks | 4 players | 6 players | 8 players |
 |---|---|---|---|
-| 1 | 62.9% | 60.4% | 59.0% |
-| 2 | 68.9% | 63.3% | 63.7% |
-| 3 | 67.8% | 68.0% | 65.3% |
-| 4 | 69.3% | 70.1% | 68.9% |
+| 1 | 71.8% | 69.0% | 65.5% |
+| 2 | 77.8% | 71.7% | 69.4% |
+| 3 | 77.6% | 76.5% | 71.1% |
+| 4 | 77.2% | 76.9% | 75.1% |
 
 | Finding friends | 4 players | 5 players | 6 players | 7 players | 8 players |
 |---|---|---|---|---|---|
-| 1 deck | 54.4% | 55.3% | 52.9% | 52.2% | 52.0% |
-| 2 decks | 55.9% | 55.9% | 52.9% | 53.6% | 53.4% |
-| 3 decks | 55.3% | 55.9% | 53.3% | 53.4% | 53.2% |
-| 4 decks | 55.7% | 56.3% | 53.6% | 54.6% | 52.4% |
+| 1 deck | 57.8% | 56.1% | 54.6% | 53.4% | 53.3% |
+| 2 decks | 59.9% | 58.3% | 56.3% | 55.3% | 54.9% |
+| 3 decks | 60.5% | 59.1% | 56.0% | 55.9% | 54.5% |
+| 4 decks | 59.9% | 60.7% | 57.5% | 57.3% | 54.4% |
 
 Shares are closer to half when finding friends because teams form during play, so both bots
 usually sit on both sides. In an earlier test, a network that practised nothing else for seven
 minutes won only 50.3% against one that spent the same time on every table.
 
-Larger tables get only 3% of the practice. With fixed teams the network still wins 68.0% with
-10 players and 5 decks, 66.2% with 12 and 6, and 61.7% with 16 and 8 (1,000 rounds each, within
-about 4 points). It is weaker there than the previous level 5, although that one had never
-practised them: it wins 47%, 46% and 44% of rounds against the older network.
+Larger tables get only 3% of the practice. With fixed teams the network still wins 71.0% with
+10 players and 5 decks, 72.1% with 12 and 6, and 72.8% with 16 and 8 (1,000 rounds each, within
+about 3 points).
 
 Over the 32 tables with 4-8 players and all [house rules](#house-rules) together, level 5 wins
-52.3% of rounds against level 4 (1,920 rounds).
+52.3% of rounds against level 4 (1,920 rounds), and level 6 wins 57.1% against level 5
+(640 rounds, within about 4 points).
 
-Training all five took 54 minutes on Windows with a Ryzen 7 9800X3D (8 cores, 32 GB) and a
-GeForce RTX 5070 Ti. On that computer `shengji bench` measures 13,000 rounds per second for
-level 4 and 145,000 for the rule-based bot. An Apple M5 (10 cores, 16 GB) manages 9,900 and
-154,000.
+Training took 54 minutes for levels 1-5 and 10 hours for level 6, on Windows with a Ryzen 7
+9800X3D (8 cores, 32 GB) and a GeForce RTX 5070 Ti. On that computer `shengji bench` measures
+13,000 rounds per second for level 4 and 145,000 for the rule-based bot. An Apple M5 (10 cores,
+16 GB) manages 9,900 and 154,000.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `shengji play level3` | play against bots in the terminal |
+| `shengji train mybot --time 2h` | [train a bot](#training-your-own) |
+| `shengji watch` | follow a run that trains in another window |
+| `shengji compare old.npz new.npz` | [find out which model is better](#measuring-strength) |
+| `shengji tournament level3 level5` | rank several bots, or all of them |
+| `shengji bench level4` | measure how fast a bot plays |
+| `shengji export level4 level4.pt` | [write a model for other tools](#weight-files), or rename it |
+
+A bot is a bundled level, an `.npz` file, `rules` (a rule-based bot) or `random`. Add `--help` to
+any command for its options.
 
 ## Training your own
 
@@ -138,10 +166,15 @@ Name a bot and say when to stop. The best network of the final generation is kep
 
 ```bash
 shengji train mybot --time 2h
-```
-```bash
 shengji train mybot --generations 40 --population 8
 ```
+
+In a terminal, training shows a live dashboard:
+
+![The training dashboard: progress, strength by generation and the population](docs/training.svg)
+
+Redirected output gets one plain line per generation instead, as does `--plain`. For a run that
+trains in the background, `shengji watch` opens the same dashboard.
 
 Limits can be a training time, a number of generations or a total number of self-play
 rounds. Training stops at whichever comes first, and the learning rate winds down towards it.
@@ -165,6 +198,7 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 | `--device cpu` | default: any working GPU, else the CPU |
 | `--models DIR`, `--runs DIR` | where to keep models, and checkpoints with history |
 | `--fresh` | ignore checkpoints and start over |
+| `--plain` | a line per generation instead of the dashboard |
 
 Every generation is saved to `runs/<name>/`, along with the best bot so far (`latest.npz`)
 and `history.jsonl`, which records fitness, evolved settings and strength against the
@@ -196,7 +230,7 @@ What matters is installing the PyTorch build for your card. On Linux and Windows
 [uv](https://docs.astral.sh/uv/guides/integration/pytorch/) can pick it for you:
 
 ```bash
-uv pip install -e '.[dev]' --torch-backend=auto
+uv pip install -e ".[dev]" --torch-backend=auto
 ```
 
 | Card | Linux | Windows | macOS |
@@ -232,8 +266,6 @@ Export for other tools as safetensors or a PyTorch file:
 
 ```bash
 shengji export level4 level4.safetensors
-```
-```bash
 shengji export level4 level4.pt
 ```
 
@@ -242,8 +274,8 @@ friends, plus `belief` for guessing hidden cards if the bot has one. Each is a s
 linear layers with ReLU between them, and the keys load straight into `torch.nn.Sequential`.
 The input is the byte features from [features.pyx](shengji_bot/engine/features.pyx) divided
 by 100. The first two return the expected (win, levels, points) after one action, which the
-bot weighs by the `goal` in the metadata. Search is code, not weights, so a level 5 file
-plays at full strength only with this engine.
+bot weighs by the `goal` in the metadata. Search is code, not weights, so level 5 and 6
+files play at full strength only with this engine.
 
 ### How it works
 
@@ -267,17 +299,7 @@ network.
 
 ## Measuring strength
 
-```bash
-shengji tournament
-```
-```bash
-shengji tournament level3 level5 --rounds 2000
-```
-```bash
-shengji bench level4
-```
-
-To find out which of two models is better, give two files (or names):
+To find out which of two models is better, give two files or names:
 
 ```bash
 shengji compare old.npz new.npz
@@ -295,6 +317,9 @@ standard errors), and otherwise says that the two are too close to call.
 | `--format 4p2d 5p3d-ff` | only these tables |
 | `--house site` | play by other [house rules](#house-rules), or `mixed` |
 | `--no-search` | compare the networks alone, which is far faster |
+
+`shengji tournament` plays every pair of bots and works out ratings. It takes `--rounds`,
+`--format` and `--house` as well.
 
 ## Using a bot in your own code
 
@@ -408,32 +433,25 @@ shengji_bot/
   engine/features.pyx   what each level may see, as network inputs
   engine/net.pyx        network inference (weights in half precision)
   engine/agent.pyx      decisions, look-ahead search, threaded self-play
-  train/                learner, evolution and training loop (PyTorch)
+  train/                learner, evolution, training loop (PyTorch) and its dashboard
   model.py, export.py   trained models and other weight formats
   evaluate.py           duplicate-deal matches and Elo
   match.py, play.py     whole matches and the terminal game
+  cli.py, ui.py         the commands, and colours for the terminal
 train_levels.py         recipes for the levels; edit this to change them
 tools/oracle/           runs the original Rust rules and whole games for comparison
 ```
 
 ## Tests
 
-```bash
-pytest
-```
-
-The comparison with the original engine needs [Rust](https://rustup.rs) and is skipped
-otherwise. To include it, build it first:
+Run `pytest`. The comparison with the original engine needs [Rust](https://rustup.rs) and is
+skipped otherwise. To include it, build it first:
 
 ```bash
 cargo build --release --manifest-path tools/oracle/Cargo.toml
 ```
 
-It replays 60 random rounds. For more, set `SITE_ROUNDS`:
-
-```bash
-SITE_ROUNDS=2000 pytest tests/test_site.py
-```
+It replays 60 random rounds. For more, set the environment variable `SITE_ROUNDS`, say to 2000.
 
 After editing a `.pyx` file, rebuild with `python setup.py build_ext --inplace`.
 

@@ -89,6 +89,7 @@ ctypedef struct Round:
     uint8_t turned[NCARD]           # kitty cards that everyone saw because nobody bid
     int8_t voids[MAXN][NES]
     int8_t nopair[MAXN][NES]
+    int8_t rounds[NES]              # how often each suit was led
 
     int8_t team[MAXN]       # 1 defending, 0 attacking, -1 not revealed yet
     int8_t nf, called

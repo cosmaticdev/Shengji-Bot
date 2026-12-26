@@ -14,6 +14,7 @@ from shengji_bot.engine.agent import SEATS, Agent, run_rounds
 from shengji_bot.engine.game import MAX_DECKS, MAX_PLAYERS, check_house
 from shengji_bot.house import HouseRules, ranks_in
 from shengji_bot.model import BUNDLED, UNTITLED, available, load_model
+from shengji_bot.styles import SCRIPTED, scripted
 from shengji_bot.ui import FAINT, GOLD, JADE, SKY, bar, rate_style, say, use_utf8
 
 
@@ -65,8 +66,8 @@ def cmd_train(args) -> int:
         sys.exit("training needs PyTorch: pip install 'shengji-bot[train]'")
     if not (args.generations or args.time or args.total_rounds):
         sys.exit("say when to stop: --generations, --time or --total-rounds")
-    if args.name in ("random", "rules") or not re.fullmatch(r"[\w-]+", args.name):
-        sys.exit("a name has letters, digits, - and _, and is not 'random' or 'rules'")
+    if args.name in SCRIPTED or not re.fullmatch(r"[\w-]+", args.name):
+        sys.exit(f"a name has letters, digits, - and _, and is not one of {', '.join(SCRIPTED)}")
     if args.worlds and args.tier < 4:
         sys.exit("search (--worlds) deals out unseen cards, which takes --tier 4")
     if args.belief_hidden and not args.worlds:
@@ -133,7 +134,7 @@ def cmd_export(args) -> int:
 
 
 def entrant(name: str, models) -> Agent:
-    return Agent(name) if name in ("random", "rules") else load_model(name, models).agent()
+    return scripted(name) or load_model(name, models).agent()
 
 
 def check_tables(house, formats) -> None:
@@ -152,10 +153,9 @@ def format_name(key: tuple[int, int, int]) -> str:
 def cmd_compare(args) -> int:
     agents = []
     for name in (args.a, args.b):
-        if name in ("random", "rules"):
-            agents.append(Agent(name))
-        else:
-            agents.append(load_model(name, args.models).agent(search=not args.no_search))
+        agents.append(
+            scripted(name) or load_model(name, args.models).agent(search=not args.no_search)
+        )
     formats = evaluate.EVERY if args.every_format else dict.fromkeys(args.format, 1.0)
     check_tables(args.house, formats)
 
@@ -197,7 +197,7 @@ def cmd_compare(args) -> int:
 
 
 def cmd_tournament(args) -> int:
-    names = args.players or ["random", "rules", *available(args.models)]
+    names = args.players or [*SCRIPTED, *available(args.models)]
     agents = [entrant(n, args.models) for n in names]
     formats = {args.format: 1.0}
     check_tables(args.house, formats)
@@ -287,7 +287,8 @@ OVERVIEW = """examples:
   shengji train mybot --time 2h          train a bot of your own
   shengji watch                          follow a run that trains in another window
 
-Models are names of bundled ones (level1 to level6), .npz files, 'rules' or 'random'.
+Models are names of bundled ones (level1 to level6), .npz files, or 'rules',
+'doubleup' or 'random'.
 Every command explains its options: shengji COMMAND --help"""
 
 
@@ -461,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     runs(p)
 
     p = command("compare", cmd_compare, "Find out which of two models is better.")
-    p.add_argument("a", metavar="A", help="a model name or file, 'rules' or 'random'")
+    p.add_argument("a", metavar="A", help="a model name or file, 'rules', 'doubleup' or 'random'")
     p.add_argument("b", metavar="B")
     p.add_argument(
         "--rounds", type=positive, default=20_000, metavar="N", help="at most (default: 20,000)"

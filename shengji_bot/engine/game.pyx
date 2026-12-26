@@ -666,6 +666,8 @@ cdef void _put_down(Round* R, Play* play, int failed) noexcept nogil:
             _fail_throw(R, &p, failed)
         set_winner(&R.lead, &p, &R.win)
         R.winner = seat
+        if R.lead.suit < NES:
+            R.rounds[R.lead.suit] += 1
     else:
         if beats(&R.T, &R.lead, &R.win, &p, &out):
             R.win = out

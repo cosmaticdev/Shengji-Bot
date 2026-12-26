@@ -19,6 +19,15 @@ from libc.math cimport exp
 from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcpy, memset
 
+from shengji_bot.engine.doubleup cimport (
+    STYLE,
+    Facts,
+    look,
+    pick_bury,
+    rate_bid,
+    rate_follow,
+    rate_lead,
+)
 from shengji_bot.engine.features cimport (
     BELIEF,
     HOLDERS,
@@ -100,6 +109,7 @@ cdef enum:
     NET = 0
     RANDOM = 1
     RULES = 2
+    STYLED = 3          # the bot of doubleup.pyx
     PLAY_DIM = PLAY_STATE + PLAY_ACTION
     MAXO = 14 * MAXD    # options in one bidding, burying or calling decision
     DEALT = 255
@@ -117,6 +127,7 @@ ctypedef struct CAgent:
     int width           # plays compared by search
     int depth           # own choices looked ahead, 0 to play to the end
     int slot            # which learner gets this agent's decisions, or -1
+    double style[STYLE] # how a styled bot plays
 
 
 ctypedef float Odds[NCARD]
@@ -280,6 +291,7 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
     """List candidate plays in S.M and score them in S.q."""
     cdef int i, k, at, seat = R.turn
     cdef float out[BATCH][HEADS]
+    cdef Facts F
     play_moves(S.cache, R, seat, A.tier, &S.M)
     if S.M.n == 1:
         S.q[0] = 0
@@ -292,6 +304,13 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
         unseen_cards(R, seat, A.tier, S.C.unseen)
         for i in range(S.M.n):
             S.q[i] = _rule_play(R, seat, &S.C, &S.M.p[i])
+        return
+    if A.kind == STYLED:
+        unseen_cards(R, seat, A.tier, S.C.unseen)
+        look(R, seat, S.C.unseen, &F)
+        for i in range(S.M.n):
+            S.q[i] = (rate_follow(R, &F, &S.M.p[i], A.style) if R.played
+                      else rate_lead(R, &F, S.C.unseen, &S.M.p[i], A.style))
         return
     encode_state(R, seat, A.tier, &S.C, S.state)
     net_input(A.play, S.state, 0, PLAY_STATE, NULL, S.base)
@@ -370,6 +389,8 @@ cdef void choose_bid(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, Bid* o
     for i in range(n):
         if A.kind == NET:
             encode_bid(R, R.turn, &opts[i], S.setup[i])
+        elif A.kind == STYLED:
+            S.q[i] = rate_bid(R, R.turn, &opts[i], A.style)
         else:
             S.q[i] = _rule_bid(R, R.turn, &opts[i])
     out[0] = opts[_pick_setup(S, n, A, g, tape, R.turn)]
@@ -378,6 +399,8 @@ cdef void choose_bid(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape, Bid* o
 cdef int choose_bury(Scratch* S, Round* R, CAgent* A, Rng* g, Tape* tape) noexcept nogil:
     cdef int c, n = 0
     cdef uint8_t opts[NCARD]
+    if A.kind == STYLED:
+        return pick_bury(R, A.style)
     for c in range(NCARD):
         if R.hand[R.burier][c]:
             opts[n] = c
@@ -715,7 +738,7 @@ cdef void play_round(Scratch* S, Scratch* S2, Round* R, CAgent** who, Rng* deal,
 
 
 cdef class Agent:
-    """A policy. kind is 'net', 'random' or 'rules'."""
+    """A policy. kind is 'net', 'random', 'rules' or 'styled', which takes a style (styles.py)."""
     cdef CAgent c
     cdef readonly object play_net
     cdef readonly object setup_net
@@ -723,8 +746,8 @@ cdef class Agent:
 
     def __init__(self, str kind="net", Net play=None, Net setup=None, int tier=4,
                  float eps=0, goal=(1 / 3, 1 / 3, 1 / 3), int worlds=0, int width=5,
-                 int slot=-1, int depth=0, Net belief=None):
-        kinds = {"net": NET, "random": RANDOM, "rules": RULES}
+                 int slot=-1, int depth=0, Net belief=None, style=None):
+        kinds = {"net": NET, "random": RANDOM, "rules": RULES, "styled": STYLED}
         if kind not in kinds:
             raise ValueError(f"unknown agent kind {kind!r}")
         if not 1 <= tier <= 5:
@@ -748,6 +771,10 @@ cdef class Agent:
                 self.c.belief = &belief.c
             self.c.play = &play.c
             self.c.setup = &setup.c
+        if (style is None) == (kind == "styled") or (style is not None and len(style) != STYLE):
+            raise ValueError(f"a styled agent, and no other, needs {STYLE} numbers for its style")
+        for i, x in enumerate(style if style is not None else ()):
+            self.c.style[i] = x
         self.play_net = play  # keeps the weights alive
         self.setup_net = setup
         self.belief_net = belief

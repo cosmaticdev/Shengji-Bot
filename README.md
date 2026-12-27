@@ -81,7 +81,7 @@ in three ways:
   over 100 deals.
 
 All this takes level 6 about 0.17 s per play in the usual game (one thread of a Ryzen 7
-9800X3D), and at times 0.6 s. Level 5 needs about 0.02 s.
+9800X3D), and at times 0.6 s. Level 5 needs about 0.03 s.
 
 No bot can win every round. The deal decides many of them, and other players' cards are
 hidden. As a yardstick, a cheating version of an earlier level 5 that saw all hands and the
@@ -94,53 +94,59 @@ played twice with the sides swapped, and each side is one level.
 
 | Level | vs the level below | vs rule-based bot | Self-play rounds | Training time |
 |---|---|---|---|---|
-| 1 Novice | 86.3% (vs random play) | 39.4% | 48 thousand | 7 s |
-| 2 Casual | 64.5% | 54.4% | 384 thousand | 42 s |
-| 3 Regular | 57.4% | 62.4% | 2.4 million | 5 min |
-| 4 Expert | 56.8% | 67.8% | 15.2 million | 30 min |
-| 5 Master | 54.0% | 70.8% | + 9.1 million | + 18 min |
-| 6 Grandmaster | 66.6% | 83.1% | + 87.2 million | + 10 h |
+| 1 Novice | 91.6% (vs random play) | 53.0% | 48 thousand | 7 s |
+| 2 Casual | 59.8% | 55.9% | 384 thousand | 35 s |
+| 3 Regular | 56.6% | 63.1% | 2.4 million | 5 min |
+| 4 Expert | 57.2% | 70.7% | 15.2 + 4.6 million | 30 + 10 min |
+| 5 Master | 61.8% | 79.0% | + 9.1 + 7.6 million | + 18 + 28 min |
+| 6 Grandmaster | 57.3% | 83.3% | + 87.2 + 14.4 million | + 10 h + 1.5 h |
+
+Second figures are for the further training in [playing as a team](#playing-as-a-team).
 
 Levels 1-4 played 10,000 rounds per pairing (within about 1 point). Level 5 is slower because
 it searches, so it played 3,000 rounds against level 4 (within about 2 points) and 1,000
-against the rule-based bot (within about 3). Its edge is the search: its network alone beats
-level 4 in only 50.2% of rounds. Level 6 played 1,000 rounds in each pairing (within about 3
-points). Without search on either side, its network beats level 5's in 59.6% of rounds (40,000,
+against the rule-based bot (within about 3). Its edge is the search: its network alone wins only
+50.1% of rounds against level 4's. Level 6 played 1,000 rounds in each pairing (within about 3
+points). Without search on either side, its network beats level 5's in 59.3% of rounds (40,000,
 within about half a point).
+
+Against [`doubleup`](#opponents-from-outside), search lifts level 5 from 52.5% of rounds to 63.3%
+(1,600 rounds) and level 6 from 62.1% to 69.5% (1,200 rounds), each within about 3 points.
 
 The bots also beat the rule-based bot at every other table. Level 6's network alone, without
 search, wins this share of rounds (4,000 per table, within about 2 points):
 
 | Decks | 4 players | 6 players | 8 players |
 |---|---|---|---|
-| 1 | 71.8% | 69.0% | 65.5% |
-| 2 | 77.8% | 71.7% | 69.4% |
-| 3 | 77.6% | 76.5% | 71.1% |
-| 4 | 77.2% | 76.9% | 75.1% |
+| 1 | 71.7% | 66.6% | 63.5% |
+| 2 | 78.3% | 74.2% | 68.7% |
+| 3 | 76.5% | 76.4% | 73.7% |
+| 4 | 78.4% | 78.1% | 75.9% |
 
 | Finding friends | 4 players | 5 players | 6 players | 7 players | 8 players |
 |---|---|---|---|---|---|
-| 1 deck | 57.8% | 56.1% | 54.6% | 53.4% | 53.3% |
-| 2 decks | 59.9% | 58.3% | 56.3% | 55.3% | 54.9% |
-| 3 decks | 60.5% | 59.1% | 56.0% | 55.9% | 54.5% |
-| 4 decks | 59.9% | 60.7% | 57.5% | 57.3% | 54.4% |
+| 1 deck | 57.8% | 55.6% | 54.3% | 52.7% | 52.6% |
+| 2 decks | 60.4% | 58.1% | 56.1% | 55.3% | 55.2% |
+| 3 decks | 61.6% | 59.9% | 57.7% | 56.4% | 55.3% |
+| 4 decks | 61.3% | 61.2% | 58.3% | 57.2% | 55.5% |
 
 Shares are closer to half when finding friends because teams form during play, so both bots
 usually sit on both sides. In an earlier test, a network that practised nothing else for seven
 minutes won only 50.3% against one that spent the same time on every table.
 
-Larger tables get only 3% of the practice. With fixed teams the network still wins 71.0% with
-10 players and 5 decks, 72.1% with 12 and 6, and 72.8% with 16 and 8 (1,000 rounds each, within
-about 3 points).
+Larger tables get only 3% of the practice. With fixed teams the network still wins 76.3% with
+10 players and 5 decks, 74.6% with 12 and 6, and 70.3% with 16 and 8 (4,000 rounds each, within
+about 2 points).
 
-Over the 32 tables with 4-8 players and all [house rules](#house-rules) together, level 5 wins
-52.3% of rounds against level 4 (1,920 rounds), and level 6 wins 57.1% against level 5
-(640 rounds, within about 4 points).
+Over the 32 tables with 4-8 players and all [house rules](#house-rules) together, without search,
+level 5 wins 50.0% of rounds against level 4 and level 6 wins 54.2% against level 5 (30,000
+rounds each, within about 1 point).
 
-Training took 54 minutes for levels 1-5 and 10 hours for level 6, on Windows with a Ryzen 7
-9800X3D (8 cores, 32 GB) and a GeForce RTX 5070 Ti. On that computer `shengji bench` measures
-13,000 rounds per second for level 4 and 145,000 for the rule-based bot. An Apple M5 (10 cores,
-16 GB) manages 9,900 and 154,000.
+The first training took 54 minutes for levels 1-5 and 10 hours for level 6, on Windows with a
+Ryzen 7 9800X3D (8 cores, 32 GB) and a GeForce RTX 5070 Ti. On that computer `shengji bench`
+measures 13,000 rounds per second for level 4 and 145,000 for the rule-based bot. An Apple M5 (10
+cores, 16 GB) manages 9,900 and 154,000. Levels 1-3 and the further training of the others ran on
+the M5.
 
 ## Commands
 
@@ -373,18 +379,17 @@ league has:
 - past champions, and bots added with `--against`.
 
 `doubleup` wins 69.7% of rounds against `rules`. Without search it also beats levels 1-3, and is
-about even with levels 4 and 5 (6,000 rounds each, within about 1.5 points):
+a little behind levels 4 and 5 (40,000 rounds each, within about half a point):
 
 | `doubleup` against | level 1 | level 2 | level 3 | level 4 | level 5 | level 6 |
 |---|---|---|---|---|---|---|
-| rounds won | 76.5% | 62.9% | 56.2% | 48.3% | 47.9% | 38.5% |
+| rounds won | 69.4% | 61.4% | 54.8% | 47.4% | 47.5% | 37.9% |
 
-The bundled levels were trained before these players joined, and it shows a little. In the first
-six tricks of a round, levels 4 and 6 often lead a lone trump that can still be beaten (11% and
-16% of their leads; `doubleup` 5%). Replaying such deals with `doubleup`'s choice instead shows
-that the habit costs about 0.7% of those rounds when the others are `doubleup` (both levels
-together, within about 0.4%). Among copies of level 6 it costs nothing measurable, which is why
-there is a [charge](#playing-as-a-team) for it.
+Before these players joined, levels 4 and 6 often led a lone trump that could still be beaten in
+the first six tricks of a round (11% and 16% of their leads; `doubleup` 5%). Replaying such deals
+with `doubleup`'s choice instead showed that the habit cost about 0.7% of those rounds when the
+others were `doubleup` (both levels together, within about 0.4%). Among copies of level 6 it cost
+nothing measurable, which is why there is a [charge](#playing-as-a-team) for it.
 
 In a small test (level 4's networks, 1.8 million rounds of the usual game, two seeds each), the
 new league made bots about 1% better at winning rounds against the same bots trained with the old

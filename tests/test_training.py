@@ -335,7 +335,9 @@ def test_the_gpu_trains_like_the_cpu():
         pytest.skip("no GPU")
     assert pick_device() == gpu
     assert learner.trains_correctly(gpu, half=False) and learner.half_works(gpu)
-    assert learner.describe(gpu).endswith("half precision")
+    assert "half precision" in learner.describe(gpu)
+    if gpu.type in ("mps", "cuda"):
+        assert learner.fused_works(gpu)
 
 
 @pytest.mark.parametrize("fault", ["wrong", "crash"])
@@ -360,7 +362,7 @@ def test_a_faulty_gpu_is_not_used(monkeypatch, fault):
     monkeypatch.setattr(Broken, "__init__", init)
     monkeypatch.setattr(learner, "PopulationNet", Broken)
     monkeypatch.setattr(
-        torch.Tensor, "to", lambda t, d, to=torch.Tensor.to: t if d is fake else to(t, d)
+        torch.Tensor, "to", lambda t, d, to=torch.Tensor.to, **k: t if d is fake else to(t, d, **k)
     )
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: fake)
@@ -383,7 +385,7 @@ def test_partners_from_outside_the_population():
     class Fake:
         cfg, rng = Config(population=3), np.random.default_rng(0)
 
-    seats = Trainer.lineups(Fake, 8000, 7)[:, :4]
+    seats = Trainer.lineups(Fake, 8000, np.full(7, 1 / 7))[:, :4]
     learner = seats < 3
     assert learner.any(1).all() and seats.max() == 9
     strangers = (learner[:, 0] != learner[:, 2]) | (learner[:, 1] != learner[:, 3])
@@ -398,6 +400,66 @@ def test_the_league_has_new_faces_in_every_generation(tmp_path):
     entry = json.loads((tmp_path / "history.jsonl").read_text())
     assert {"levels", "win_rate"} == set(entry["vs_doubleup"])
     assert set(entry["basics"]) <= set(RULES) and len(entry["basics"]) > 4
+
+
+def test_harder_opponents_come_up_more_often(tmp_path):
+    trainer = Trainer(TINY, tiny_config(styles=2), Stop(1), tmp_path)
+    assert np.allclose(trainer.odds(), 1 / 4)
+    trainer.hard = np.array([0.2, 0.4, 0.3, 0.5])  # rules, doubleup and two styles
+    trainer.snapshots = [None]  # joined just now, so not measured
+    odds = trainer.odds()
+    assert np.allclose(odds / odds[0], [1, 4, 4, 4, 0.5**2 / 0.2**2])
+    faces = trainer.lineups(20_000, odds)[:, :4]
+    met = np.bincount(faces.ravel(), minlength=8)[3:]
+    assert np.allclose(met / met.sum(), odds, atol=0.01)
+
+
+def test_the_tournament_says_who_is_hard(tmp_path):
+    trainer = Trainer(TINY, tiny_config(eval_rounds=800), Stop(1), tmp_path)
+    agents = [m.agent(search=False) for m in trainer.models(False)]
+    _, _, hard = trainer.tournament([*agents, Agent("random"), Agent("rules")], None)
+    assert len(hard) == 2 and hard[1] > 0.7 and hard[1] > hard[0] + 0.1
+
+
+def test_a_refined_bot_meets_its_old_self(tmp_path, monkeypatch):
+    seen = []
+    run = Trainer.run
+    monkeypatch.setattr(Trainer, "run", lambda self: seen.append(len(self.fixed)) or run(self))
+    args = dict(runs=tmp_path, log=lambda _: None)
+    train(replace(TINY, name="a"), tiny_config(), Stop(1), tmp_path / "a.npz", **args)
+    start = str(tmp_path / "a.npz")
+    train(
+        replace(TINY, name="b"),
+        tiny_config(),
+        Stop(1),
+        tmp_path / "b.npz",
+        start_from=start,
+        **args,
+    )
+    assert seen == [2, 3]
+
+
+def test_the_single_pass_optimizer_is_right(monkeypatch):
+    """On the CPU too, where it is not used because it gains nothing."""
+    x = torch.randint(0, 2, (3, 64, 20), dtype=torch.uint8) * 100
+    y, lr = x[..., :3].float() / 50 - 0.5, torch.tensor([1e-2, 1e-3, 0.0])
+    nets = [
+        PopulationNet(3, 20, (8,), torch.device("cpu"), torch.Generator().manual_seed(1), fused=f)
+        for f in (False, True)
+    ]
+    for net in nets:
+        for _ in range(120):
+            net.step(x, y, lr)
+    for group in ("params", "average", "moment1", "moment2"):
+        for a, b in zip(*(getattr(n, group) for n in nets), strict=True):
+            assert torch.allclose(a, b, atol=1e-4)
+    # An overflow in one member leaves it as it was, and the others learn on.
+    net, before = nets[1], [p.detach().clone() for p in nets[1].params]
+    y[1] = float("inf")
+    net.step(x, y, lr)
+    assert all((p[1] == b[1]).all() for p, b in zip(net.params, before, strict=True))
+    assert (net.params[0][0] != before[0][0]).any()
+    assert all(p.isfinite().all() for p in [*net.params, *net.average])
 
 
 def test_a_run_keeps_its_charge(tmp_path):

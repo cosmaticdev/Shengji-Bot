@@ -271,6 +271,12 @@ GPU or 6.2 s on the CPU. A faster GPU soon waits for self-play: with a Ryzen 7 9
 RTX 5070 Ti, that is about 70% of level 6's training time, so more CPU cores would help most.
 Small networks gain less from a GPU.
 
+Updating the weights used to take a third to a half of each step on the GPU. PyTorch's fused Adam
+does it in one pass over memory, which made whole steps 17-38% shorter on the M5. The trainer
+checks it against the plain version first and falls back to that if they differ. If the first
+line of a run ends in "fast optimizer", it is in use. Level 5 then trained in 26% less time and came
+out as strong; level 6 took as long as before, because there self-play is what takes the time.
+
 ### Weight files
 
 A model is one `.npz` file (NumPy arrays plus JSON metadata). The metadata has the display name
@@ -363,6 +369,28 @@ Rounds are within about 0.3 points and matches within about 1.3. `doubleup` was 
 opponent, so this says less about strangers. Against its older self, the new level 6 wins 49.6% of
 rounds in the usual game and only 45-46% at one-deck tables with fixed teams.
 
+#### Beyond the seven rules
+
+Good players have more habits than these, and a bot that leaves one may be wrong or may have seen
+something. In 5,300 such decisions by levels 5 and 6 (usual game, without search), both its play
+and the usual one were played to the end on 60 sampled deals. For no habit did leaving it lose
+measurably, though the rarer ones came up only 13-50 times. Level 6 gained a little from leading
+suits that an opponent can trump:
+
+| Habit | level 5 keeps to it | level 6 |
+|---|---|---|
+| playing last, win with the cheapest card that does | 88% | 92% |
+| playing last, spend no joker on a trick without points | 94% | 96% |
+| unable to win or follow, keep the trumps | 97% | 97% |
+| losing a single, do not split a pair | 99.8% | 99.6% |
+| losing a single, play one of the two lowest cards | 80% | 80% |
+| do not trump the partner's ace | 85% | 72% |
+| lead no suit that an opponent can trump | 74% | 74% |
+| attacking, lead the suit that the partner can trump | 45% | 36% |
+
+The bot itself plays the sampled deals on, so this cannot show a mistake that it also makes later
+in the round.
+
 ### Opponents from outside
 
 Bots that only meet their own kind can settle on habits that work with nobody else. So 30% of
@@ -376,7 +404,12 @@ league has:
   thumb, such as cashing sure winners and keeping pairs whole;
 - four players with random weights for the same rules, new in every generation, so that no
   single style can be learnt by heart;
-- past champions, and bots added with `--against`.
+- past champions, and bots added with `--against`;
+- when training goes on from a finished bot, that bot.
+
+The better one of them does against the bots in training, the more often it comes up: twice the
+share of rounds won means four times as often. In runs of 1.2 million rounds, too short to say much,
+this made levels 5 and 6 neither stronger nor weaker than picking everyone equally often.
 
 `doubleup` wins 69.7% of rounds against `rules`. Without search it also beats levels 1-3, and is
 a little behind levels 4 and 5 (40,000 rounds each, within about half a point):

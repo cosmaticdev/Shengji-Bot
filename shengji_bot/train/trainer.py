@@ -127,6 +127,7 @@ class Trainer:
         # Opponents that never change. The first two did not learn from self-play.
         self.fixed = [Agent("rules"), styles.trained(), *league]
         self.snapshots: list[Model] = []
+        self.hard = np.zeros(0)  # rounds that each of the league won lately, see odds()
         self.generation = 0
         self.rounds = 0
         self.seconds = 0.0  # spent in finished generations
@@ -162,30 +163,45 @@ class Trainer:
             *(m.agent(search=False) for m in self.snapshots),
         ]
 
+    def odds(self) -> np.ndarray:
+        """How often to play with each of league(): the more, the better they do.
+
+        Someone who wins 40% of rounds comes up four times as often as someone who wins 20%.
+        """
+        kinds = [len(self.fixed), self.cfg.styles, len(self.snapshots)]
+        hard = np.full(sum(kinds), 0.4)
+        if len(self.hard):
+            fixed, styles_, own = np.split(self.hard, np.cumsum(kinds[:2]))
+            # Styles are new every time and snapshots move up, so these count as groups.
+            styles_, own = (g.mean() if len(g) else 0.5 for g in (styles_, own))
+            hard = np.repeat([*fixed, styles_, own], [1] * len(fixed) + kinds[1:])
+        odds = np.clip(hard, 0.05, 1) ** 2
+        return odds / odds.sum()
+
     # -- self-play --
 
-    def lineups(self, n: int, opponents: int) -> np.ndarray:
-        """Agents 0..population-1 are learners; the league follows."""
-        size = self.cfg.population
+    def lineups(self, n: int, odds: np.ndarray) -> np.ndarray:
+        """Agents 0..population-1 are learners; the league follows, who come up by `odds`."""
+        size, opponents = self.cfg.population, len(odds)
         me = (np.arange(n) + self.rng.integers(size)) % size
         roll, cfg = self.rng.random(n), self.cfg
         them = self.rng.integers(0, size, n)
         them = np.where(roll < cfg.mirror_share, me, them)
         outside = roll > 1 - cfg.league_share
-        them = np.where(outside, size + self.rng.integers(0, opponents, n), them)
+        them = np.where(outside, size + self.rng.choice(opponents, n, p=odds), them)
         swap = self.rng.random(n) < 0.5
         odd = np.arange(SEATS) % 2 == 1
         seats = np.where(odd ^ swap[:, None], them[:, None], me[:, None])
         # Habits that only work with a copy of oneself lose with these partners.
         mixed = (roll >= cfg.mirror_share) & (roll < cfg.mirror_share + cfg.mixed_share)
-        anyone = size + self.rng.integers(0, opponents, seats.shape)
+        anyone = size + self.rng.choice(opponents, seats.shape, p=odds)
         anyone = np.where(self.rng.random(seats.shape) < 0.5, me[:, None], anyone)
         anyone[np.arange(n), self.rng.integers(0, 4, n)] = me  # at least one learner
         return np.where(mixed[:, None], anyone, seats).astype(np.int32)
 
     def self_play(self, rounds: int, agents: list[Agent], pool) -> list:
         games = evaluate.sample_games(self.rng, rounds, self.cfg.formats, self.cfg.house)
-        seats = self.lineups(rounds, len(agents) - self.cfg.population)
+        seats = self.lineups(rounds, self.odds())
         seed = int(self.rng.integers(2**62))
         step = self.cfg.chunk
         deals = 8 * step if self.belief else 0
@@ -213,7 +229,6 @@ class Trainer:
         x = torch.from_numpy(x).to(self.device)
         y = torch.from_numpy(y).to(self.device)
         lr = torch.tensor([float(g.lr * decay) for g in self.genes], dtype=torch.float32)
-        lr = lr.to(self.device)
         steps = max(1, round(sum(map(len, own)) / size * self.cfg.reuse / batch))
         need = steps * batch
         picks = []
@@ -234,7 +249,7 @@ class Trainer:
         rows = torch.from_numpy(np.concatenate(deals)).to(self.device)
         order = torch.randperm(len(rows), device=self.device)
         batches = rows.index_select(0, order).split(self.cfg.batch)
-        lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32, device=self.device)
+        lr = torch.tensor([self.cfg.belief_lr * decay], dtype=torch.float32)
         x, y = DIMS["play_state"], slice(DIMS["play_state"], None)
         losses = [self.belief.step(b[None, :, :x], b[None, :, y], lr) for b in batches]
         return float(torch.stack(losses).mean())
@@ -242,7 +257,8 @@ class Trainer:
     # -- evolution --
 
     def tournament(self, agents: list[Agent], pool):
-        """Mean levels per round of each member against everyone else."""
+        """Mean levels per round of each member against everyone else, how sure that is, and
+        the share of rounds that each of the league won."""
         size = self.cfg.population
         pairs = self.cfg.eval_rounds * size // 2
         games = evaluate.sample_games(self.rng, pairs, self.cfg.formats, self.cfg.house)
@@ -254,12 +270,13 @@ class Trainer:
         first[0::2, 0::2] = first[1::2, 1::2] = True
         seats = np.where(first, np.repeat(a, 2)[:, None], np.repeat(b, 2)[:, None])
         out, _ = evaluate.play(agents, games, seats, int(self.rng.integers(2**62)), pool)
-        u, _ = evaluate.side_scores(out, games, first)
-        u = u.reshape(-1, 2).mean(1)
+        u, w = (x.reshape(-1, 2).mean(1) for x in evaluate.side_scores(out, games, first))
         scores = [np.concatenate([u[a == m], -u[b == m]]) for m in range(size)]
         fitness = np.array([s.mean() for s in scores])
         error = float(np.mean([s.std() / np.sqrt(len(s)) for s in scores]))
-        return fitness, error
+        hard = [0.5 - w[b == m].mean() / 2 if (b == m).any() else 0.4
+                for m in range(size, len(agents))]  # fmt: skip
+        return fitness, error, np.array(hard)
 
     def evolve(self, error: float) -> list[tuple[int, int]]:
         pairs = select(self.fitness, error, self.rng)
@@ -339,7 +356,7 @@ class Trainer:
 
         models = self.models(True)
         self.shown.phase, self.shown.step = "ranking the population", 0.97
-        self.fitness, error = self.tournament(
+        self.fitness, error, self.hard = self.tournament(
             [m.agent(search=False) for m in models] + league, pool
         )
         best = int(np.argmax(self.fitness))
@@ -391,7 +408,7 @@ class Trainer:
         models = self.models(True)
         league = self.league()
         rounds, self.cfg.eval_rounds = self.cfg.eval_rounds, 3 * self.cfg.eval_rounds
-        self.fitness, _ = self.tournament([m.agent(search=False) for m in models] + league, pool)
+        self.fitness, *_ = self.tournament([m.agent(search=False) for m in models] + league, pool)
         self.cfg.eval_rounds = rounds
         best = int(np.argmax(self.fitness))
         model = models[best]
@@ -540,6 +557,9 @@ def train(
     finished model (an .npz file). `view` shows the progress; by default that is a line per
     generation, printed or passed to `log`.
     """
+    refined = str(start_from or "").endswith(".npz")
+    if refined and Path(start_from).exists():
+        league = [*league, load_model(start_from)]  # as good as the bot itself, and different
     opponents = [m.agent(search=False) for m in league]
     view = view or PlainView(log)
     trainer = Trainer(spec, config, stop, Path(runs) / spec.name, opponents, view)
@@ -547,7 +567,7 @@ def train(
         view.say(f"{spec.name}: continuing after generation {trainer.generation}")
         if trainer.progress() >= 1:
             view.say(f"{spec.name}: already trained this far; raise the limit to train further")
-    elif start_from and str(start_from).endswith(".npz"):
+    elif refined:
         model = load_model(start_from)
         trainer.adopt(model)
         view.say(f"{spec.name}: starting from {model.name}, {start_from}")

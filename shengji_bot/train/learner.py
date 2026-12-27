@@ -15,6 +15,7 @@ from shengji_bot.model import add_inputs, added_inputs
 
 HEADS = 3
 SCALE = 1024.0  # keeps half-precision gradients clear of underflow
+BETA1, BETA2, EPS = 0.9, 0.999, 1e-8  # Adam's usual settings
 
 
 def pick_device(name: str = "auto") -> torch.device:
@@ -56,12 +57,34 @@ def trains_correctly(device: torch.device, half: bool) -> bool:
     results = []
     for where, precision in ((torch.device("cpu"), False), (device, half)):
         rng.manual_seed(1)
-        net = PopulationNet(2, 300, (256, 128), where, rng, half=precision)
+        net = PopulationNet(2, 300, (256, 128), where, rng, half=precision, fused=False)
         for _ in range(3):
-            loss = net.step(x.to(where), y.to(where), lr.to(where))
+            loss = net.step(x.to(where), y.to(where), lr)
         results.append([loss.cpu(), *(m.cpu().flatten() for m in net.moment1)])
     # A NaN fails every comparison.
     return all(torch.cosine_similarity(a, b, dim=0) > 0.999 for a, b in zip(*results, strict=True))
+
+
+@lru_cache
+def fused_works(device: torch.device) -> bool:
+    """Whether this GPU has PyTorch's Adam that passes over the weights once, and it is right."""
+    if device.type == "cpu":
+        return False  # no gain
+    x = (torch.rand(3, 256, 300, generator=torch.Generator().manual_seed(0)) < 0.1).float() * 100
+    y, lr = x[..., :3] / 50 - 0.5, torch.tensor([1e-3, 3e-4, 0.0])
+    ends = []
+    try:
+        for fused in (False, True):
+            rng = torch.Generator().manual_seed(1)
+            net = PopulationNet(3, 300, (64, 32), device, rng, half=False, fused=fused)
+            first = [p.detach().clone() for p in net.params]
+            for _ in range(5):
+                net.step(x.to(device), y.to(device), lr)
+            ends.append([(p.detach() - f).cpu() for p, f in zip(net.params, first, strict=True)])
+    except (RuntimeError, NotImplementedError, TypeError, AttributeError):
+        return False
+    # A NaN fails every comparison.
+    return all(bool(((a - b).abs() < 2e-5).all()) for a, b in zip(*ends, strict=True))
 
 
 def describe(device: torch.device) -> str:
@@ -69,17 +92,21 @@ def describe(device: torch.device) -> str:
     backend = getattr(torch, device.type, None)
     name = backend.get_device_name(device) if hasattr(backend, "get_device_name") else ""
     precision = "half" if half_works(device) else "full"
-    return f"{device}{f' ({name})' if name else ''}, {precision} precision"
+    adam = ", fast optimizer" if fused_works(device) else ""
+    return f"{device}{f' ({name})' if name else ''}, {precision} precision{adam}"
 
 
 class PopulationNet:
     outputs = HEADS
 
-    def __init__(self, members, inputs, hidden, device, generator=None, half=None, kind="play"):
+    def __init__(
+        self, members, inputs, hidden, device, generator=None, half=None, kind="play", fused=None
+    ):
         sizes = [inputs, *hidden, self.outputs]
         self.device = device
         self.kind = kind  # play, setup or belief
         self.half = half_works(device) if half is None else half
+        self.fused = fused_works(device) if fused is None else fused
         self.params = []
         for i, (a, b) in enumerate(zip(sizes, sizes[1:], strict=False)):
             # Inputs are sparse, so the first layer can start larger; start the output near 0.
@@ -111,31 +138,57 @@ class PopulationNet:
         return (out - y).square().mean(dim=2)
 
     def step(self, x, y, lr):
-        """One Adam step on raw byte features. `lr` has one entry per member."""
-        x = (x.half() if self.half else x.float()) / DIMS["one"]
+        """One Adam step on raw byte features. `lr` has one entry per member, on the CPU."""
+        x = x.to(torch.half if self.half else torch.float, copy=True).mul_(1 / DIMS["one"])
         loss = self.row_loss(self.forward(x), y).mean(dim=1)
         grads = torch.autograd.grad(loss.sum() * SCALE, self.params)
         self.steps += 1
-        t = self.steps
-        b1, b2, keep = 0.9, 0.999, min(0.999, t / (t + 10))
+        # The average moves so slowly that every fourth step will do.
+        every = 4 if self.steps > 100 else 1
+        keep = min(0.999, self.steps / (self.steps + 10)) ** every
         with torch.no_grad():
             # On a GPU this costs as much as the backward pass, so passes over memory count.
-            for g in grads:
-                torch.nan_to_num_(g, 0.0, 0.0, 0.0)
-            norm = torch.stack([torch.linalg.vector_norm(g, dim=(1, 2)) for g in grads])
-            norm = torch.linalg.vector_norm(norm, dim=0) / SCALE
-            clip = (1.0 / (norm + 1e-6)).clamp(max=1.0).view(-1, 1, 1) / SCALE
-            fix = (1 - b2**t) ** 0.5
-            rate = lr.view(-1, 1, 1) * fix / (1 - b1**t)
-            for p, g, m, v, a in zip(
-                self.params, grads, self.moment1, self.moment2, self.average, strict=True
-            ):
-                g.mul_(clip)
-                m.lerp_(g, 1 - b1)
-                v.mul_(b2).addcmul_(g, g, value=1 - b2)
-                p.sub_(torch.div(m, v.sqrt().add_(1e-8 * fix)).mul_(rate))
-                a.lerp_(p, 1 - keep)
+            (self._adam_fused if self.fused else self._adam)(grads, lr)
+            if self.steps % every == 0:
+                for p, a in zip(self.params, self.average, strict=True):
+                    a.lerp_(p, 1 - keep)
         return loss.detach()
+
+    def _norms(self, grads):
+        """The length of each member's gradient."""
+        norm = torch.stack([torch.linalg.vector_norm(g, dim=(1, 2)) for g in grads])
+        return torch.linalg.vector_norm(norm, dim=0) / SCALE
+
+    def _adam_fused(self, grads, lr):
+        norm = self._norms(grads)
+        # What to divide gradients by, so that none is longer than 1. Members with an overflow
+        # sit this step out.
+        scale = ((norm + 1e-6).clamp(min=1.0) * SCALE).unbind()
+        skip = (~norm.isfinite()).float().unbind()
+        step = [torch.full((), float(self.steps), device=self.device)] * len(grads)
+        groups = zip(
+            *(zip(*(t.unbind() for t in group), strict=True)
+              for group in (self.params, grads, self.moment1, self.moment2)),
+            strict=True,
+        )  # fmt: skip
+        for m, (p, g, m1, m2) in enumerate(groups):
+            torch._fused_adam_(
+                p, g, m1, m2, [], step, lr=float(lr[m]), beta1=BETA1, beta2=BETA2,
+                weight_decay=0.0, eps=EPS, amsgrad=False, maximize=False,
+                grad_scale=scale[m], found_inf=skip[m],
+            )  # fmt: skip
+
+    def _adam(self, grads, lr):
+        for g in grads:
+            torch.nan_to_num_(g, 0.0, 0.0, 0.0)
+        clip = (1.0 / (self._norms(grads) + 1e-6)).clamp(max=1.0).view(-1, 1, 1) / SCALE
+        fix = (1 - BETA2**self.steps) ** 0.5
+        rate = lr.to(self.device).view(-1, 1, 1) * fix / (1 - BETA1**self.steps)
+        for p, g, m, v in zip(self.params, grads, self.moment1, self.moment2, strict=True):
+            g.mul_(clip)
+            m.lerp_(g, 1 - BETA1)
+            v.mul_(BETA2).addcmul_(g, g, value=1 - BETA2)
+            p.sub_(torch.div(m, v.sqrt().add_(EPS * fix)).mul_(rate))
 
     def copy_member(self, source: int, target: int, noise: float, generator=None):
         """Overwrite one member with a slightly mutated copy of another."""

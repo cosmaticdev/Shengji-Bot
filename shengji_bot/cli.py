@@ -1,4 +1,4 @@
-"""Command line: shengji play | train | watch | compare | tournament | bench | export."""
+"""Command line: shengji play | train | watch | compare | habits | tournament | bench | export."""
 
 import argparse
 import re
@@ -84,8 +84,9 @@ def cmd_train(args) -> int:
         args.title,
     )
     config = Config(
-        population=args.population, rounds=args.rounds, device=args.device, seed=args.seed
-    )
+        population=args.population, rounds=args.rounds, device=args.device, seed=args.seed,
+        basics=args.basics,
+    )  # fmt: skip
     config.house = args.house
     if args.format:
         config.formats = {f: 1.0 for f in args.format}
@@ -196,6 +197,40 @@ def cmd_compare(args) -> int:
     return 0
 
 
+HABITS = {
+    "trump": "early lead: no single trump that others can beat",
+    "winner": "early lead: a sure winner in a fresh suit, or a combination",
+    "points": "early lead: no single 5, 10 or K that others can beat",
+    "take": "opponents win 10+ points: take the trick",
+    "feed": "partner wins: give the most points",
+    "overtake": "partner wins: do not beat them for nothing",
+    "keep": "opponents win: give the fewest points",
+}
+
+
+def cmd_habits(args) -> int:
+    names = args.players or [*available(args.models), "doubleup"]
+    formats = {args.format: 1.0}
+    check_tables(args.house, formats)
+    rows = []
+    for name in names:
+        agent = scripted(name, slot=0)
+        if not agent:
+            agent = load_model(name, args.models).agent(slot=0, search=args.search)
+        rows.append(
+            evaluate.habits(
+                agent, rounds=args.rounds, seed=args.seed, formats=formats, house=args.house
+            )
+        )
+    wide, w = max(map(len, HABITS.values())), max(7, *map(len, names))
+    say(("How often bots keep to the basics", "bold"))
+    say(" " * wide, "  ", (" ".join(f"{n:>{w}}" for n in names), FAINT))
+    for rule, about in HABITS.items():
+        shares = [row[rule][1] for row in rows]
+        say(f"{about:<{wide}}  ", (" ".join(f"{x:{w}.1%}" for x in shares), JADE))
+    return 0
+
+
 def cmd_tournament(args) -> int:
     names = args.players or [*SCRIPTED, *available(args.models)]
     agents = [entrant(n, args.models) for n in names]
@@ -295,6 +330,12 @@ Every command explains its options: shengji COMMAND --help"""
 def positive(text: str) -> int:
     if (value := int(text)) < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def share(text: str) -> float:
+    if not 0 <= (value := float(text)) <= 1:
+        raise argparse.ArgumentTypeError("must be from 0 to 1")
     return value
 
 
@@ -440,7 +481,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="per generation, in steps of 4,000 (default: 150,000)",
     )
     g.add_argument("--against", nargs="+", default=(), metavar="BOT", help="more opponents")
-    g.add_argument("--start-from", metavar="RUN", help="begin with another run's population")
+    g.add_argument(
+        "--start-from", metavar="RUN", help="begin with another run's population, or an .npz file"
+    )
+    g.add_argument(
+        "--basics",
+        type=share,
+        default=0.15,
+        metavar="X",
+        help="charge for straying from the basics of team play, 0-1 (default: 0.15)",
+    )
     g.add_argument(
         "--format",
         type=parse_format,
@@ -480,6 +530,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="such as 4p2d 5p2d-ff (default: 4p2d)",
     )
     kind.add_argument("--every-format", action="store_true", help="4-8 players, 1-4 decks")
+    rules(p)
+    seed(p)
+    models(p)
+
+    p = command("habits", cmd_habits, "See how often bots keep to the basics of team play.")
+    p.add_argument("players", nargs="*", metavar="BOT", help="default: all of them")
+    p.add_argument(
+        "--rounds", type=positive, default=4000, metavar="N", help="per bot (default: 4,000)"
+    )
+    p.add_argument("--search", action="store_true", help="let bots search, far slower")
+    table(p)
     rules(p)
     seed(p)
     models(p)

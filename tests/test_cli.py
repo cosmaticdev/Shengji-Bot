@@ -77,6 +77,12 @@ def test_times():
             parse_time(bad)
 
 
+def test_habits_command(capsys):
+    main(["habits", "level1", "doubleup", "--rounds", "200"])
+    out = capsys.readouterr().out
+    assert "level1" in out and out.count("%") == 14
+
+
 def test_train_and_export_commands(tmp_path, capsys):
     pytest.importorskip("torch")
     where = ["--models", str(tmp_path), "--runs", str(tmp_path / "runs")]

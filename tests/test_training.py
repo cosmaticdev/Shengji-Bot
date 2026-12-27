@@ -9,7 +9,9 @@ import pytest
 import shengji_bot
 from shengji_bot import evaluate
 from shengji_bot.engine.agent import Agent
+from shengji_bot.engine.basics import RULES
 from shengji_bot.engine.features import DIMS, OLD_DIMS
+from shengji_bot.engine.net import Net
 from shengji_bot.export import export
 from shengji_bot.model import BUNDLED, Model, add_inputs, added_inputs, available, load_model
 from shengji_bot.train.population import Genes, select
@@ -75,8 +77,6 @@ def test_export_matches_training_network():
     net = PopulationNet(2, 40, (16, 8), torch.device("cpu"))
     x = torch.randint(0, 250, (2, 5, 40), dtype=torch.uint8)
     want = net.forward(x.float() / 100)
-    from shengji_bot.engine.net import Net
-
     for m, layers in enumerate(net.export(averaged=False)):
         got = Net(layers)(x[m].numpy())
         np.testing.assert_allclose(got, want[m].detach().numpy(), atol=2e-4)
@@ -221,8 +221,6 @@ def test_exported_weights_give_the_same_values(kind, tmp_path):
     net = torch.nn.Sequential(*layers[:-1])
     net.load_state_dict(state)
     x = np.random.default_rng(0).integers(0, 200, (6, inputs_of(model)), np.uint8)
-    from shengji_bot.engine.net import Net
-
     got = net(torch.from_numpy(x).float() / 100).detach().numpy()
     np.testing.assert_allclose(
         got, Net(model.networks()["play"])(x), rtol=0, atol=0.01 * np.abs(got).max()
@@ -384,3 +382,36 @@ def test_the_league_has_new_faces_in_every_generation(tmp_path):
     trainer.run()
     entry = json.loads((tmp_path / "history.jsonl").read_text())
     assert {"levels", "win_rate"} == set(entry["vs_doubleup"])
+    assert set(entry["basics"]) <= set(RULES) and len(entry["basics"]) > 4
+
+
+def test_a_run_keeps_its_charge(tmp_path):
+    said, spec = [], replace(TINY, name="run")
+    args = dict(runs=tmp_path, log=said.append)
+    first = train(spec, tiny_config(basics=0), Stop(1), tmp_path / "a.npz", **args)
+    again = train(spec, tiny_config(basics=0.3), Stop(1), tmp_path / "a.npz", **args)
+    assert first.basics == again.basics == load_model(tmp_path / "a.npz").basics == 0
+    assert any("goes on charging 0 " in line for line in said)
+    # Copies of this project from before there were charges can still read the file.
+    assert "basics" not in again.meta() and again.meta()["info"]["basics"] == 0
+
+
+def test_starting_from_a_finished_model(tmp_path):
+    parent = load_model("level1")
+    spec = Spec("child", 3, (40,), (32,))
+    trainer = Trainer(spec, tiny_config(basics=0.2), Stop(1), tmp_path)
+    trainer.adopt(parent)
+    first = trainer.models(True)[0]
+    assert first.goal == pytest.approx(parent.goal) and first.basics == 0.2
+    # The first member plays just like it, though its network is wider; the others differ.
+    x = np.random.default_rng(0).integers(0, 100, (20, 2000), dtype=np.uint8)
+    old, *new = (Net(m.play)(x) for m in (parent, *trainer.models(True)))
+    np.testing.assert_allclose(old, new[0], atol=2e-3)
+    assert np.abs(old - new[1]).max() > 0.01
+    model = train(
+        spec, tiny_config(), Stop(1), tmp_path / "c.npz", runs=tmp_path,
+        start_from=str(BUNDLED / "level1.npz"), log=lambda _: None,
+    )  # fmt: skip
+    assert model.basics == Config().basics == load_model(tmp_path / "c.npz").basics
+    with pytest.raises(CheckpointError, match="larger"):
+        Trainer(replace(spec, hidden=(16,)), tiny_config(), Stop(1), tmp_path).adopt(parent)

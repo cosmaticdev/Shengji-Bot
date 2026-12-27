@@ -25,16 +25,16 @@ TRAINED = (
 LIMIT = 2.8  # that training kept every number within this
 
 
-def trained() -> Agent:
+def trained(**kw) -> Agent:
     """The strongest of them."""
-    return Agent("styled", style=TRAINED)
+    return Agent("styled", style=TRAINED, **kw)
 
 
-def scripted(name: str) -> Agent | None:
+def scripted(name: str, **kw) -> Agent | None:
     """A bot that is known by its name rather than by a model file."""
     if name == "doubleup":
-        return trained()
-    return Agent(name) if name in SCRIPTED else None
+        return trained(**kw)
+    return Agent(name, **kw) if name in SCRIPTED else None
 
 
 def random_style(rng: np.random.Generator) -> Agent:

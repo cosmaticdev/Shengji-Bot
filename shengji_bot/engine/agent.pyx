@@ -19,6 +19,13 @@ from libc.math cimport exp
 from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcpy, memset
 
+from shengji_bot.engine.basics cimport (
+    BASICS,
+    Faults,
+    find_faults,
+    tally_faults,
+    weigh_faults,
+)
 from shengji_bot.engine.doubleup cimport (
     STYLE,
     Facts,
@@ -128,6 +135,7 @@ ctypedef struct CAgent:
     int depth           # own choices looked ahead, 0 to play to the end
     int slot            # which learner gets this agent's decisions, or -1
     double style[STYLE] # how a styled bot plays
+    float basics        # charge for straying from the rules of basics.pyx
 
 
 ctypedef float Odds[NCARD]
@@ -147,12 +155,15 @@ ctypedef struct Scratch:
     int deals[MAXC]
     Odds odds[MAXN + 1]         # belief: how likely each holder is, seat R.n the kitty
     float logit[BELIEF]
+    Faults faults
+    float charge[MAXC]          # what those cost each play, if they were worked out
+    int64_t* tally              # counts how often each learner keeps to the rules, or NULL
 
 
 # Decisions of one kind, waiting for the round's outcome.
 ctypedef struct Tape:
     uint8_t* x
-    float* y            # outcome (win, levels, points)
+    float* y            # outcome (win, levels, points), less any charge
     int16_t* slot
     int8_t* seat
     int dim, n, cap
@@ -161,6 +172,7 @@ ctypedef struct Tape:
 cdef Scratch* _scratch() noexcept nogil:
     cdef Scratch* S = <Scratch*>malloc(sizeof(Scratch))
     if S != NULL:
+        S.tally = NULL
         S.cache = cache_new()
         if S.cache == NULL:
             free(S)
@@ -258,7 +270,7 @@ cdef float _rule_call(Round* R, int c, int skip) noexcept nogil:
 # -------------------------------------------------------------------------- decisions
 
 cdef void _tape_add(Tape* t, uint8_t* a, int na, uint8_t* b, int nb, int slot,
-                    int seat) noexcept nogil:
+                    int seat, float charge=0) noexcept nogil:
     cdef uint8_t* x
     if t.n == t.cap:
         return
@@ -269,6 +281,7 @@ cdef void _tape_add(Tape* t, uint8_t* a, int na, uint8_t* b, int nb, int slot,
     if t.slot != NULL:
         t.slot[t.n] = slot
         t.seat[t.n] = seat
+        t.y[3 * <size_t>t.n] = charge   # until the outcome is known
     t.n += 1
 
 
@@ -326,10 +339,24 @@ cdef void score_plays(Scratch* S, Round* R, CAgent* A, Rng* g) noexcept nogil:
         at += BATCH
 
 
+cdef bint _charge(Scratch* S, Round* R, CAgent* A) noexcept nogil:
+    """Fill S.charge for the plays in S.M; whether any rule applies, with S.faults filled."""
+    cdef int i
+    if (A.basics > 0 or S.tally != NULL) and find_faults(R, R.turn, A.tier, &S.M, S.faults):
+        weigh_faults(S.faults, S.M.n, S.charge)
+        for i in range(S.M.n):
+            S.charge[i] *= A.basics
+        return True
+    for i in range(S.M.n):
+        S.charge[i] = 0
+    return False
+
+
 cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
                      Tape* tape, Tape* deals) noexcept nogil:
     cdef int k
     cdef uint8_t answer[BELIEF]
+    cdef bint watched = A.slot >= 0 and (tape != NULL or S.tally != NULL), found
     score_plays(S, R, A, g)
     if S.M.n == 1:
         return 0
@@ -339,8 +366,13 @@ cdef int choose_play(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g,
         if A.worlds > 0:
             search(S, S2, R, A, g)
         k = _argmax(S.q, S.M.n, g)
-    if tape != NULL and A.slot >= 0:
-        _tape_add(tape, S.state, PLAY_STATE, S.action[k], PLAY_ACTION, A.slot, R.turn)
+    if watched:
+        found = _charge(S, R, A)
+        if found and S.tally != NULL:
+            tally_faults(S.faults, S.M.n, k, S.tally + 2 * BASICS * A.slot)
+        if tape != NULL:
+            _tape_add(tape, S.state, PLAY_STATE, S.action[k], PLAY_ACTION, A.slot, R.turn,
+                      S.charge[k])
     if deals != NULL and A.slot >= 0 and rnd_unit(g) < DEAL_SHARE:
         encode_holders(R, R.turn, &S.C.V, answer)
         _tape_add(deals, S.state, PLAY_STATE, answer, BELIEF, 0, 0)
@@ -671,6 +703,7 @@ cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept 
         S.deals[i] = 0
         prior[i] = S.q[i]
     memset(S.mean, 0, S.M.n * sizeof(S.mean[0]))
+    _charge(S, R, A)
     _sort_plays(S.q, order, S.M.n)
     for k in range(left, S.M.n):
         S.q[order[k]] = -1e9
@@ -696,7 +729,9 @@ cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept 
         # The network's own estimate counts as a few extra samples.
         for k in range(left):
             i = order[k]
-            S.q[i] = (S.deals[i] * _value(A, S.mean[i]) + 4 * prior[i]) / (S.deals[i] + 4)
+            # It has learnt what straying from the basics costs, which deals do not show.
+            S.q[i] = (S.deals[i] * (_value(A, S.mean[i]) - S.charge[i]) + 4 * prior[i]) / (
+                S.deals[i] + 4)
         if not A.depth or left <= 2:
             return
         _sort_plays(S.q, order, left)
@@ -708,9 +743,15 @@ cdef void search(Scratch* S, Scratch* S2, Round* R, CAgent* A, Rng* g) noexcept 
 # -------------------------------------------------------------------------- self-play
 
 cdef void _finish_tape(Tape* t, int start, Round* R) noexcept nogil:
-    cdef int i
+    cdef int i, k
+    cdef float charge
+    cdef float* y
     for i in range(start, t.n):
-        outcome(R, t.seat[i], t.y + 3 * <size_t>i)
+        y = t.y + 3 * <size_t>i
+        charge = y[0]
+        outcome(R, t.seat[i], y)
+        for k in range(3):  # so that it counts the same whatever the goal
+            y[k] -= charge
 
 
 cdef void play_round(Scratch* S, Scratch* S2, Round* R, CAgent** who, Rng* deal, Rng* g,
@@ -746,7 +787,7 @@ cdef class Agent:
 
     def __init__(self, str kind="net", Net play=None, Net setup=None, int tier=4,
                  float eps=0, goal=(1 / 3, 1 / 3, 1 / 3), int worlds=0, int width=5,
-                 int slot=-1, int depth=0, Net belief=None, style=None):
+                 int slot=-1, int depth=0, Net belief=None, style=None, float basics=0):
         kinds = {"net": NET, "random": RANDOM, "rules": RULES, "styled": STYLED}
         if kind not in kinds:
             raise ValueError(f"unknown agent kind {kind!r}")
@@ -758,6 +799,8 @@ cdef class Agent:
             raise ValueError("search needs a network")
         if worlds < 0 or width < 1 or depth < 0:
             raise ValueError("worlds and depth must be >= 0 and width >= 1")
+        if not 0 <= basics <= 1:
+            raise ValueError("basics must be 0..1")
         if kind == "net":
             if play is None or setup is None:
                 raise ValueError("a net agent needs both networks")
@@ -786,6 +829,7 @@ cdef class Agent:
         self.c.width = width
         self.c.slot = slot
         self.c.depth = depth
+        self.c.basics = basics
 
 
 SEATS = MAXN
@@ -794,14 +838,16 @@ GAME_FIELDS = ("players", "decks", "finding_friends", "rank", "landlord", "seed"
 
 
 def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] seats,
-               int64_t seed, int play_cap=0, int setup_cap=0, int deal_cap=0):
+               int64_t seed, int play_cap=0, int setup_cap=0, int deal_cap=0, tally=None):
     """Play one round per row of `games` (columns GAME_FIELDS; landlord -1 = open bid).
 
     seats[g, s] is the index of the agent in seat s, with SEATS columns. Releases the GIL, so call it from
     several threads. Returns (outcomes[g, seat, 3], points[g], plays, setups, deals).
     plays and setups are (features, outcomes, slots) of recorded decisions. deals holds some of
     the positions, each followed by the answer a belief network should give. All three are
-    None unless there is room for them.
+    None unless there is room for them. `tally`, an int64 array [slots, 2 * rules], gets how
+    often each rule of basics.pyx came up for the agents with a slot, and how often they kept
+    to it.
     """
     cdef int n_games = games.shape[0], i, s, n = len(agents)
     cdef CAgent* pool
@@ -817,6 +863,14 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
     cdef Tape* pts = NULL
     cdef Tape* ptd = NULL
     cdef uint8_t[:, ::1] dx
+    cdef int64_t[:, ::1] counts
+    cdef int64_t* tallies = NULL
+    if tally is not None:
+        counts = tally
+        slots = max((<Agent?>a).c.slot for a in agents) + 1
+        if counts.shape[1] != 2 * BASICS or counts.shape[0] < max(1, slots):
+            raise ValueError("bad shape of tally")
+        tallies = &counts[0, 0]
     if games.shape[1] not in (6, 6 + HOUSE) or seats.shape[1] != MAXN or seats.shape[0] != n_games:
         raise ValueError("bad shapes")
     for i in range(n_games):
@@ -874,6 +928,7 @@ def run_rounds(list agents, const int64_t[:, ::1] games, const int32_t[:, ::1] s
         free(H)
         raise MemoryError
     g.s = seed
+    S.tally = tallies
     try:
         for i in range(n):
             pool[i] = (<Agent?>agents[i]).c

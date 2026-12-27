@@ -267,11 +267,17 @@ class PlainView:
             run.history[-1],
             "" if run.progress is None else f" ({min(run.progress, 1):4.0%})",
         )
+        extra = ""  # not in runs from before there were these
+        if them := h.get("vs_doubleup"):
+            extra += f"  vs doubleup {them['levels']:+.2f} ({them['win_rate']:.0%})"
+        if kept := h.get("basics"):
+            extra += f"  basics {sum(kept.values()) / len(kept):.0%}"
         self.log(
             f"{run.name} gen {h['generation']:3d}{share}"
             f"  loss {h['loss']:.3f}"
             f"  fitness {min(h['fitness']):+.2f}..{max(h['fitness']):+.2f}"
             f"  vs rules {h['vs_rules']['levels']:+.2f} ({h['vs_rules']['win_rate']:.0%})"
+            f"{extra}"
             f"  replaced {len(h['replaced'])}/{len(h['fitness'])}  {h['seconds']:.0f}s"
         )
 

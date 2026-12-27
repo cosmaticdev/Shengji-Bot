@@ -81,6 +81,14 @@ class Model:
     info: dict | None = None  # how it was trained
     belief: list = field(default_factory=list)
 
+    @property
+    def basics(self) -> float:
+        """What training charged for straying from the rules of engine/basics.pyx.
+
+        The networks have learnt it, but search has to be told.
+        """
+        return (self.info or {}).get("basics", 0.0)
+
     def agent(self, *, eps: float = 0.0, slot: int = -1, search: bool = True, **kw) -> Agent:
         return Agent(
             "net",
@@ -94,7 +102,7 @@ class Model:
             depth=self.depth,
             belief=Net(self.belief) if search and self.worlds and self.belief else None,
             slot=slot,
-            **kw,
+            **(dict(basics=self.basics) | kw),
         )
 
     @property

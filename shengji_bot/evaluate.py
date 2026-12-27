@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from shengji_bot.engine.agent import SEATS, Agent, run_rounds
+from shengji_bot.engine.basics import RULES
 from shengji_bot.house import COLUMNS, PAGE, SITE, HouseRules, random_rules, ranks_in
 
 # (players, decks, finding friends): share of rounds.
@@ -139,6 +140,38 @@ def compare(
     rng = np.random.default_rng(seed)
     deals = sample_games(rng, max(2, rounds // 2), formats, house)
     return score(*duel(a, b, deals, int(rng.integers(2**31)), pool))
+
+
+def habits(agent: Agent, other: Agent | None = None, rounds: int = 4000, *, seed: int = 0,
+           formats=None, house=PAGE, pool=None) -> dict[str, tuple[int, float]]:  # fmt: skip
+    """How well an agent with slot 0 keeps to the rules of engine/basics.pyx.
+
+    It plays with copies of itself, or against `other`. Gives, for each rule, how often it came
+    up and the share of those times that the agent kept to it.
+    """
+    games = sample_games(np.random.default_rng(seed), rounds, formats, house)
+    seats = np.zeros((rounds, SEATS), np.int32)
+    if other is not None:
+        seats[(np.arange(SEATS) + np.arange(rounds)[:, None]) % 2 == 1] = 1
+    agents = [agent] if other is None else [agent, other]
+    step = max(1, math.ceil(rounds / (threads() * 4)))
+
+    def part(i):
+        tally = np.zeros((1, 2 * len(RULES)), np.int64)
+        run_rounds(agents, games[i : i + step], seats[i : i + step], seed + i, tally=tally)
+        return tally[0]
+
+    starts = range(0, rounds, step)
+    if pool is None:
+        with ThreadPoolExecutor(threads()) as own:
+            total = sum(own.map(part, starts))
+    else:
+        total = sum(pool.map(part, starts))
+    came_up, kept = total[0::2], total[1::2]
+    return {
+        rule: (int(n), float(k / n) if n else math.nan)
+        for rule, n, k in zip(RULES, came_up, kept, strict=True)
+    }
 
 
 # Standard errors that settle a comparison. Looking again after every batch gives chance more

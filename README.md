@@ -152,6 +152,7 @@ Training took 54 minutes for levels 1-5 and 10 hours for level 6, on Windows wit
 | `shengji train mybot --time 2h` | [train a bot](#training-your-own) |
 | `shengji watch` | follow a run that trains in another window |
 | `shengji compare old.npz new.npz` | [find out which model is better](#measuring-strength) |
+| `shengji habits level4 level6` | see how often bots keep to [the basics of team play](#playing-as-a-team) |
 | `shengji tournament level3 level5` | rank several bots, or all of them |
 | `shengji bench level4` | measure how fast a bot plays |
 | `shengji export level4 level4.pt` | [write a model for other tools](#weight-files), or rename it |
@@ -193,7 +194,8 @@ rounds. Training stops at whichever comes first, and the learning rate winds dow
 | `--worlds 24` | finished bot searches this many deals per play; `--width` plays compared, `--depth` own plays to look ahead |
 | `--belief-hidden 384 256` | add a network that guesses hidden cards for the search |
 | `--against level4 level5` | more opponents to practise against |
-| `--start-from RUN` | begin with the final population of another run; the new networks may be wider |
+| `--start-from RUN` | begin with the final population of another run, or with a finished model (an `.npz` file); the new networks may be wider |
+| `--basics 0.15` | how much to charge for straying from [the basics of team play](#playing-as-a-team), 0 for nothing |
 | `--format 4p2d 5p2d-ff` | table formats to practise, in equal shares (default: [all](#rules)) |
 | `--house site` | [house rules](#house-rules) to practise (default `mixed`) |
 | `--device cpu` | default: any working GPU, else the CPU |
@@ -305,6 +307,29 @@ One generation:
 
 Bidding, burying the kitty and naming friends are learned the same way by a second, smaller
 network.
+
+### Playing as a team
+
+Copies of one network win just as often with habits that no human partner would follow, so
+self-play never corrects them. Training therefore charges a little for straying from seven rules
+that people expect of each other ([basics.pyx](shengji_bot/engine/basics.pyx)):
+
+| When | Rule |
+|---|---|
+| leading, first half of the round | no single trump that others can beat |
+| | with a sure winner in a fresh plain suit, lead it, or a pair, tractor or throw |
+| | no single five, ten or king that others can beat |
+| the trick is decided, opponents win | take it if there are ten points or more in it |
+| | otherwise give as few points as possible |
+| the trick is decided, partner wins | give as many points as possible |
+| | do not beat the partner without adding points |
+
+"Decided" means that you play last, or that nobody after you can beat your partner. The bot knows
+that only from its own hand and the cards it has seen played.
+
+They are not hard rules: a bot still breaks one when that wins clearly more. The charge is taken
+off the outcomes that the network learns to predict, so the habits are in the weights, and stay
+there on a website or in an export. `shengji habits` shows how often a bot keeps to each rule.
 
 ### Opponents from outside
 
@@ -483,6 +508,7 @@ shengji_bot/
   house.py              house rules
   engine/moves.pyx      candidate plays
   engine/features.pyx   what each level may see, as network inputs
+  engine/basics.pyx     the basics of team play, and how far a play strays from them
   engine/net.pyx        network inference (weights in half precision)
   engine/agent.pyx      decisions, look-ahead search, threaded self-play
   train/                learner, evolution, training loop (PyTorch) and its dashboard

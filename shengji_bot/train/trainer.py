@@ -23,7 +23,7 @@ from shengji_bot import evaluate, styles
 from shengji_bot.engine.agent import SEATS, Agent, run_rounds
 from shengji_bot.engine.features import DIMS
 from shengji_bot.house import HouseRules
-from shengji_bot.model import UNTITLED, Model
+from shengji_bot.model import UNTITLED, Model, load_model
 from shengji_bot.train.learner import BeliefNet, PopulationNet, describe, pick_device
 from shengji_bot.train.population import Genes, select
 from shengji_bot.train.view import PlainView, Run
@@ -86,6 +86,7 @@ class Config:
     snapshots: int = 4  # own past champions kept in the league
     eval_rounds: int = 1_500  # tournament rounds per member and generation
     share_data: bool = False  # members also learn from each other's decisions
+    basics: float = 0.15  # charge for straying from the rules of engine/basics.pyx
     belief_lr: float = 1e-3
     noise: float = 0.02  # weight mutation, relative to each layer's spread
     formats: dict = field(default_factory=lambda: dict(evaluate.MIXED))
@@ -122,6 +123,7 @@ class Trainer:
                 1, DIMS["play_state"], spec.belief_hidden, self.device, kind="belief"
             )
         self.genes = [Genes.random(self.rng) for _ in range(members)]
+        self.basics = config.basics
         # Opponents that never change. The first two did not learn from self-play.
         self.fixed = [Agent("rules"), styles.trained(), *league]
         self.snapshots: list[Model] = []
@@ -138,7 +140,16 @@ class Trainer:
         belief = self.belief.export(averaged)[0] if self.belief and averaged else []
         return [
             Model(
-                s.title, s.tier, play, setup, genes.goal, s.worlds, s.width, s.depth, belief=belief
+                s.title,
+                s.tier,
+                play,
+                setup,
+                genes.goal,
+                s.worlds,
+                s.width,
+                s.depth,
+                belief=belief,
+                info={"basics": self.basics},
             )
             for (play, setup), genes in zip(nets, self.genes, strict=True)
         ]
@@ -332,6 +343,7 @@ class Trainer:
             [m.agent(search=False) for m in models] + league, pool
         )
         best = int(np.argmax(self.fitness))
+        habits = evaluate.habits(models[best].agent(search=False, slot=0), rounds=2_000, pool=pool)
         rules, outsider = (
             evaluate.compare(models[best].agent(search=False), them, 2_000, seed=1, pool=pool)
             for them in self.fixed[:2]
@@ -363,6 +375,7 @@ class Trainer:
                          "win_rate": round(float(rules.win_rate), 3)},
             "vs_doubleup": {"levels": round(float(outsider.levels), 3),
                             "win_rate": round(float(outsider.win_rate), 3)},
+            "basics": {rule: round(kept, 3) for rule, (n, kept) in habits.items() if n},
             "seconds": round(seconds, 1),
             "progress": round(after, 4),
             "title": self.shown.title,
@@ -392,6 +405,7 @@ class Trainer:
             "seconds": round(self.seconds),
             "population": self.cfg.population,
             "genes": self.genes[member].dump(),
+            "basics": self.basics,
             "seed": self.cfg.seed,
         }
 
@@ -408,6 +422,7 @@ class Trainer:
             "setup": self.setup_net.state(),
             "belief": self.belief.state() if self.belief else None,
             "genes": [g.dump() for g in self.genes],
+            "basics": self.basics,
             "rng": self.rng.bit_generator.state,
             "snapshots": len(self.snapshots),
         }
@@ -454,6 +469,35 @@ class Trainer:
             raise CheckpointError(f"no run to start from at {path}")
         self._load_population(path, grow=True)
 
+    def adopt(self, model: Model) -> None:
+        """Start from a finished model, whose networks may be narrower: one member is a copy of
+        it and the others are mutated ones."""
+        spec, mine = self.spec, self.cfg.population
+        nets = [(self.play_net, model.play, spec.hidden, mine)]
+        nets += [(self.setup_net, model.setup, spec.setup_hidden, mine)]
+        if self.belief and model.belief:
+            nets += [(self.belief, model.belief, spec.belief_hidden, 1)]
+        fits = spec.tier >= model.tier
+        for _, layers, hidden, _ in nets:
+            old = [w.shape[1] for w, _ in layers[:-1]]
+            fits &= len(old) == len(hidden) and all(
+                m >= o for m, o in zip(hidden, old, strict=True)
+            )
+        if not fits:
+            raise CheckpointError(f"{model.name} does not fit: a new run may only be larger")
+        for net, layers, _, members in nets:
+            weights = [torch.from_numpy(x) for w, b in layers for x in (w[None], b[None, None])]
+            zeros = [torch.zeros_like(w) for w in weights]
+            state = dict(params=weights, moment1=zeros, moment2=zeros, average=weights, steps=0)
+            net.load(state, grow=True)
+            for m in range(1, members):
+                net.copy_member(0, m, self.cfg.noise)
+        first = replace(Genes.random(self.rng), goal=model.goal)
+        if genes := (model.info or {}).get("genes"):
+            # Its learning rate suited the end of a run, and this is the start of one.
+            first = replace(first, lr=max(3e-4, genes["lr"]), eps=genes["eps"])
+        self.genes = [first, *(first.mutate(self.rng) for _ in range(mine - 1))]
+
     def resume(self) -> bool:
         path = self.run_dir / "state.pt"
         if not path.exists():
@@ -462,6 +506,14 @@ class Trainer:
         self.rng.bit_generator.state = state["rng"]
         self.generation, self.rounds = state["generation"], state["rounds"]
         self.seconds = state["seconds"]
+        # What the networks have learnt so far. Older runs had no such charge.
+        self.basics = state.get("basics", 0.0)
+        if self.basics != self.cfg.basics:
+            self.view.say(
+                f"{self.spec.name}: this run goes on charging {self.basics:g} for straying from"
+                f" the basics, not {self.cfg.basics:g}; to change that, start a new run from its"
+                " .npz file"
+            )
         self.snapshots = [
             Model.load(self.run_dir / f"snapshot{i}.npz") for i in range(state["snapshots"])
         ]
@@ -484,8 +536,9 @@ def train(
     """Train until `stop`, keep the champion in `out`, and return it.
 
     A run lives in runs/<name> and continues where it left off unless `fresh`. A new run
-    can start from the final population of another one with networks no wider. `view` shows
-    the progress; by default that is a line per generation, printed or passed to `log`.
+    can start from the final population of another one with networks no wider, or from a
+    finished model (an .npz file). `view` shows the progress; by default that is a line per
+    generation, printed or passed to `log`.
     """
     opponents = [m.agent(search=False) for m in league]
     view = view or PlainView(log)
@@ -494,6 +547,10 @@ def train(
         view.say(f"{spec.name}: continuing after generation {trainer.generation}")
         if trainer.progress() >= 1:
             view.say(f"{spec.name}: already trained this far; raise the limit to train further")
+    elif start_from and str(start_from).endswith(".npz"):
+        model = load_model(start_from)
+        trainer.adopt(model)
+        view.say(f"{spec.name}: starting from {model.name}, {start_from}")
     elif start_from:
         trainer.inherit(Path(runs) / start_from)
         view.say(f"{spec.name}: starting from the population of {start_from}")

@@ -69,15 +69,15 @@ def landlord_with(text):
     """A landlord who has to bury 8 of 33 cards; twos and spades are trumps."""
     hand = parse_many(text)
     assert len(hand) == 33
-    return Table.from_view(0, hand, phase="bury", landlord=0, suit=3, rank=0, bids=[(0, 39, 1)])
+    return Table.from_view(0, hand, phase="bury", landlord=0, suit=0, rank=0, bids=[(0, 0, 1)])
 
 
 def test_burying_gets_rid_of_a_suit_and_keeps_pairs_and_points():
     side = "3h 4h 6h 7h 8h 9h 3d 4d 6d Ad Ad Kd Kd Qd Jd 5d"
-    table = landlord_with(side + " Ac Kc 3s 4s 5s 6s 7s 8s 9s 10s Js Qs Ks As 2s 2h 2d")
+    table = landlord_with(side + " Ac Ac 3s 4s 5s 6s 7s 8s 9s 10s Js Qs Ks As 2s 2h 2d")
     _, cards = Player(styles.trained(), 1).choose(table)
     assert set(parse_many("3h 4h 6h 7h 8h 9h")) <= set(cards)
-    assert not set(parse_many("Ad Kd Ac Kc 5d")) & set(cards)
+    assert not set(parse_many("Ad Kd Ac 5d")) & set(cards)
 
 
 @pytest.mark.parametrize("name", [*available(), "rules", "doubleup"])

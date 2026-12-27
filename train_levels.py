@@ -2,6 +2,8 @@
 
     python train_levels.py          all of them, in order (level 6 takes hours)
     python train_levels.py 4 5      only these
+    python train_levels.py --refine 0.3
+                                    go on from the bundled ones for 0.3 times as long
 
 Edit LEVELS to change them. Levels are only recipes: nothing in the package knows them.
 """
@@ -36,7 +38,10 @@ LEVELS = {
     ),
     4: Level("Expert", Spec("level4", 4, (256, 256, 128), (128, 64)), Stop(100)),
     5: Level(
-        "Master", Spec("level5", 4, (256, 256, 128), (128, 64), worlds=24), Stop(60), parent=4
+        "Master",
+        Spec("level5", 4, (512, 256, 128), (128, 64), worlds=60, width=6, depth=2),
+        Stop(100),
+        parent=4,
     ),
     # Larger networks that remember who played what and guess who holds what, a shorter but
     # smarter look-ahead, and a long run in which the members share their experience.
@@ -59,17 +64,28 @@ LEVELS = {
 }
 
 
-def train_level(number: int, models: Path, runs: Path, *, fresh=False, view=None, **config) -> None:
+def shorten(stop: Stop, share: float) -> Stop:
+    if stop.seconds:
+        return Stop(seconds=stop.seconds * share)
+    return Stop(max(1, round(stop.generations * share)))
+
+
+def train_level(
+    number: int, models: Path, runs: Path, *, fresh=False, view=None, refine=None, **config
+) -> None:
     level = LEVELS[number]
+    start = LEVELS[level.parent].spec.name if level.parent else None
+    if refine:
+        start = str(BUNDLED / f"{level.spec.name}.npz")
     train(
         replace(level.spec, title=f"Level {number} {level.title}"),
         Config(**(level.config | config)),
-        level.stop,
+        shorten(level.stop, refine) if refine else level.stop,
         models / f"{level.spec.name}.npz",
         runs=runs,
         # Practise against the two levels below as well.
         league=[load_model(LEVELS[n].spec.name, models) for n in range(max(1, number - 2), number)],
-        start_from=LEVELS[level.parent].spec.name if level.parent else None,
+        start_from=start,
         fresh=fresh,
         view=view,
     )
@@ -82,13 +98,19 @@ def main(argv=None) -> None:
     parser.add_argument("--runs", type=Path, default=Path("runs"), help="checkpoints and history")
     parser.add_argument("--device", default="auto", help="default: any working GPU, else cpu")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--refine", type=float, metavar="SHARE", help="go on from the bundled level for this share"
+        " of its usual training, instead of starting over",
+    )  # fmt: skip
     parser.add_argument("--fresh", action="store_true", help="ignore existing checkpoints")
     parser.add_argument("--plain", action="store_true", help="a line per generation, no dashboard")
     args = parser.parse_args(argv)
     if unknown := set(args.levels) - set(LEVELS):
         parser.error(f"no such level: {', '.join(map(str, unknown))}")
+    if args.refine is not None and args.refine <= 0:
+        parser.error("--refine takes a number above 0, such as 0.3")
     use_utf8()
-    settings = dict(fresh=args.fresh, device=args.device, seed=args.seed)
+    settings = dict(fresh=args.fresh, refine=args.refine, device=args.device, seed=args.seed)
     try:
         for number in sorted(set(args.levels or LEVELS)):
             train_level(number, args.models, args.runs, view=pick_view(args.plain), **settings)

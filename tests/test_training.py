@@ -18,6 +18,7 @@ from shengji_bot.train.population import Genes, select
 
 torch = pytest.importorskip("torch")
 
+import train_levels  # noqa: E402
 from shengji_bot.train import learner  # noqa: E402
 from shengji_bot.train.learner import PopulationNet, pick_device  # noqa: E402
 from shengji_bot.train.trainer import (  # noqa: E402
@@ -46,8 +47,22 @@ def test_level_ladder_is_what_we_promise():
         if level.spec.name in available():  # level 6 takes hours to train
             bundled = load_model(level.spec.name)
             assert bundled.name.startswith(f"Level {level.spec.name[-1]} ")
-            for key in ("tier", "worlds", "width", "depth"):
-                assert getattr(bundled, key) == getattr(level.spec, key)
+            assert bundled.tier == level.spec.tier
+            assert bool(bundled.worlds) == bool(level.spec.worlds)
+
+
+def test_levels_can_go_on_from_the_bundled_ones(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(train_levels, "train", lambda *a, **kw: calls.append((a, kw)))
+    where = ["--plain", "--runs", str(tmp_path), "--models", str(BUNDLED)]
+    train_levels.main(["5", *where])
+    train_levels.main(["5", "--refine", "0.3", *where])
+    (usual, usual_kw), (short, short_kw) = calls
+    assert usual_kw["start_from"] == "level4" and usual[2] == LEVELS[5].stop
+    assert short_kw["start_from"] == str(BUNDLED / "level5.npz")
+    assert short[2].generations == round(0.3 * LEVELS[5].stop.generations)
+    with pytest.raises(SystemExit):
+        train_levels.main(["5", "--refine", "0", *where])
 
 
 def test_models_load_by_name_or_path():

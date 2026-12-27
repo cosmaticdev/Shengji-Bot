@@ -225,9 +225,17 @@ first.
 To keep the bundled files and earlier runs, train somewhere else and compare:
 
 ```bash
-python train_levels.py --runs runs/outside --models runs/outside/models
-shengji compare runs/outside/models/level4.npz level4
+python train_levels.py --runs runs/team --models runs/team/models
+shengji compare runs/team/models/level4.npz level4
 ```
+
+Add `--refine 0.3` to go on from the bundled levels for 0.3 times the usual training, instead of
+starting over.
+
+Level 5's recipe now has a wider network (512-256-128) and level 6's kind of look-ahead (60 deals,
+six plays, two decisions ahead). With the bundled network, those search settings won 65.8% of
+rounds against `doubleup` instead of 54.2%, in about the same time (600 rounds each, within about
+4 points).
 
 ### GPUs
 
@@ -331,6 +339,25 @@ They are not hard rules: a bot still breaks one when that wins clearly more. The
 off the outcomes that the network learns to predict, so the habits are in the weights, and stay
 there on a website or in an export. `shengji habits` shows how often a bot keeps to each rule.
 
+The bundled levels were trained without this charge. Training them further with it changed their
+habits but hardly their strength. Shares of the times that each rule came up, without search:
+
+| Rule | level 5 before | after | level 6 before | after |
+|---|---|---|---|---|
+| no beatable single trump early | 89% | 99% | 80% | 99% |
+| lead a sure winner or a combination early | 85% | 97% | 72% | 97% |
+| no beatable single 5, 10 or K early | 94% | 95% | 95% | 99% |
+| take tricks of ten points or more | 95% | 96% | 93% | 97% |
+| give the partner the most points | 76% | 89% | 78% | 93% |
+| do not beat the partner for nothing | 83% | 94% | 88% | 97% |
+| give opponents the fewest points | 93% | 97% | 92% | 98% |
+| **rounds won against `doubleup`** | 51.9% | 52.8% | 62.0% | 62.3% |
+| **whole matches won against `doubleup`** | 57.9% | 63.5% | 94.1% | 95.3% |
+
+Rounds are within about 0.3 points and matches within about 1.3. `doubleup` was also a training
+opponent, so this says less about strangers. Against its older self, the new level 6 wins 49.6% of
+rounds in the usual game and only 45-46% at one-deck tables with fixed teams.
+
 ### Opponents from outside
 
 Bots that only meet their own kind can settle on habits that work with nobody else. So 30% of
@@ -340,7 +367,8 @@ league has:
 - `rules`, this project's rule-based bot;
 - `doubleup`, the trained bot of [maohuajie1114/shengji](https://github.com/maohuajie1114/shengji)
   without its endgame search, ported to run inside the engine
-  ([doubleup.pyx](shengji_bot/engine/doubleup.pyx)). It rates plays by 64 weighted rules of thumb, such as cashing sure winners and keeping pairs whole;
+  ([doubleup.pyx](shengji_bot/engine/doubleup.pyx)). It rates plays by 64 weighted rules of
+  thumb, such as cashing sure winners and keeping pairs whole;
 - four players with random weights for the same rules, new in every generation, so that no
   single style can be learnt by heart;
 - past champions, and bots added with `--against`.
@@ -356,7 +384,8 @@ The bundled levels were trained before these players joined, and it shows a litt
 six tricks of a round, levels 4 and 6 often lead a lone trump that can still be beaten (11% and
 16% of their leads; `doubleup` 5%). Replaying such deals with `doubleup`'s choice instead shows
 that the habit costs about 0.7% of those rounds when the others are `doubleup` (both levels
-together, within about 0.4%). Among copies of level 6 it costs nothing measurable.
+together, within about 0.4%). Among copies of level 6 it costs nothing measurable, which is why
+there is a [charge](#playing-as-a-team) for it.
 
 In a small test (level 4's networks, 1.8 million rounds of the usual game, two seeds each), the
 new league made bots about 1% better at winning rounds against the same bots trained with the old

@@ -56,7 +56,7 @@ level6`.
 | 2 Casual | + the score | no | 64-64 | no |
 | 3 Regular | + who is out of which suit; own buried cards | no | 192-192-96 | no |
 | 4 Expert | + every card played so far | **yes** | 256-256-128 | no |
-| 5 Master | same as level 4 | **yes** | 256-256-128 | **yes** |
+| 5 Master | same as level 4 | **yes** | 512-256-128 | **yes** |
 | 6 Grandmaster | + who played each card | **yes** | 1024-512-256 | **yes**, smarter |
 
 Levels differ in what they may know, how much they can learn, and how long they train.
@@ -66,21 +66,19 @@ The limits are enforced where positions are encoded
 accident.
 
 Level 5 starts from level 4's final population, trains further, and also searches. For its
-five best-looking plays it deals the unseen cards at random in 24 ways that fit what it knows
-(hand sizes, exhausted suits, cards shown in bids and failed throws), plays each deal to the
-end, and picks the play with the best average, counting the network's own estimate as four
-more deals.
+six best-looking plays it deals the unseen cards at random in 60 ways that fit what it knows
+(hand sizes, exhausted suits, cards shown in bids and failed throws). It plays each deal on until
+two more decisions of its own, asks its network how good that position is, and picks the play
+with the best average, counting the network's own first estimate as four more deals.
 
 Level 6 starts from level 5's final population and trains for 10 hours. It differs from level 5
-in four ways:
+in three ways:
 
 - It remembers who played each card, not just which cards are gone.
 - A second network learns to guess who holds each unseen card, so the deals it samples are
   likely ones rather than merely possible ones.
-- It looks two of its own decisions ahead and then trusts its network, instead of playing
-  every deal to the end. That saves enough time to compare eight plays over 100 deals.
-- Its networks are larger and trained on 87 million rounds, 3.2 times as many as levels 1-5
-  together.
+- Its networks are larger and trained on over 100 million rounds, and it compares eight plays
+  over 100 deals.
 
 All this takes level 6 about 0.17 s per play in the usual game (one thread of a Ryzen 7
 9800X3D), and at times 0.6 s. Level 5 needs about 0.02 s.
@@ -233,7 +231,7 @@ Add `--refine 0.3` to go on from the bundled levels for 0.3 times the usual trai
 starting over.
 
 Level 5's recipe now has a wider network (512-256-128) and level 6's kind of look-ahead (60 deals,
-six plays, two decisions ahead). With the bundled network, those search settings won 65.8% of
+six plays, two decisions ahead). With the previous network, those search settings won 65.8% of
 rounds against `doubleup` instead of 54.2%, in about the same time (600 rounds each, within about
 4 points).
 
@@ -339,8 +337,9 @@ They are not hard rules: a bot still breaks one when that wins clearly more. The
 off the outcomes that the network learns to predict, so the habits are in the weights, and stay
 there on a website or in an export. `shengji habits` shows how often a bot keeps to each rule.
 
-The bundled levels were trained without this charge. Training them further with it changed their
-habits but hardly their strength. Shares of the times that each rule came up, without search:
+Levels 1-3 were trained with this charge from the start. Levels 4-6 were first trained without it
+and then further with it, which changed their habits but hardly their strength. Shares of the
+times that each rule came up, without search:
 
 | Rule | level 5 before | after | level 6 before | after |
 |---|---|---|---|---|

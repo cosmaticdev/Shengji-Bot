@@ -1,4 +1,5 @@
 import random
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -7,7 +8,9 @@ from shengji_bot import evaluate, styles
 from shengji_bot.cards import parse_many
 from shengji_bot.engine.agent import SEATS, Agent, Player, run_rounds
 from shengji_bot.engine.basics import RULES, faults
+from shengji_bot.engine.features import DIMS
 from shengji_bot.engine.game import Table
+from shengji_bot.engine.net import Net
 from shengji_bot.model import load_model
 
 # Cards worth nothing to fill a hand with: trumps, then clubs. Twos and spades are trumps.
@@ -140,9 +143,24 @@ def rounds(agent, n=200, **kw):
     return run_rounds([agent], games, seats, 5, n * 240, 0, **kw)
 
 
+def untrained(**kw):
+    """A bot without good habits, whatever the bundled ones have learnt."""
+    rng = np.random.default_rng(0)
+
+    def net(*sizes):
+        return Net(
+            [
+                (rng.normal(0, 0.3, (i, o)).astype(np.float32), rng.normal(0, 0.1, o))
+                for i, o in pairwise(sizes)
+            ]
+        )
+
+    play = net(DIMS["play_state"] + DIMS["play_action"], 16, 3)
+    return Agent("net", play, net(DIMS["setup"], 8, 3), tier=4, **kw)
+
+
 def test_what_breaking_a_rule_costs_is_taken_off_the_outcome():
-    model = load_model("level1")
-    plain, charged = (rounds(model.agent(slot=0, basics=b)) for b in (0, 0.1))
+    plain, charged = (rounds(untrained(slot=0, basics=b)) for b in (0, 0.1))
     assert (plain[2][0] == charged[2][0]).all()  # it does not change how a bot plays
     off = plain[2][1] - charged[2][1]
     np.testing.assert_allclose(off[:, 0], off[:, 1], atol=1e-6)
@@ -151,10 +169,10 @@ def test_what_breaking_a_rule_costs_is_taken_off_the_outcome():
 
 def test_habits():
     good = evaluate.habits(Agent("styled", style=styles.TRAINED, slot=0), None, 2000)
-    bad = evaluate.habits(load_model("level1").agent(slot=0), styles.trained(), 2000)
+    bad = evaluate.habits(untrained(slot=0), styles.trained(), 2000)
     assert list(good) == list(bad) == list(RULES)
     assert all(n > 500 and kept > 0.9 for n, kept in good.values())
-    assert bad["overtake"][1] < 0.5
+    assert all(bad[rule][1] < 0.5 for rule in ("winner", "take", "feed"))
 
 
 def test_the_charge_must_make_sense():

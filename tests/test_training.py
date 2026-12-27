@@ -47,8 +47,8 @@ def test_level_ladder_is_what_we_promise():
         if level.spec.name in available():  # level 6 takes hours to train
             bundled = load_model(level.spec.name)
             assert bundled.name.startswith(f"Level {level.spec.name[-1]} ")
-            assert bundled.tier == level.spec.tier
-            assert bool(bundled.worlds) == bool(level.spec.worlds)
+            for key in ("tier", "worlds", "width", "depth"):
+                assert getattr(bundled, key) == getattr(level.spec, key)
 
 
 def test_levels_can_go_on_from_the_bundled_ones(monkeypatch, tmp_path):
